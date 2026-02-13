@@ -1,0 +1,199 @@
+Design Spec: Iterative Proportional Fitting (IPF) Library in Rust
+Overview
+A Rust library (ipf) implementing the iterative proportional fitting (raking) algorithm for adjusting contingency tables/matrices to match known marginal distributions. The library should be generic over dimensionality, numerically robust, and zero-copy where possible.
+
+Core Design Principles
+Correctness first — convergence guarantees and numerical stability over raw speed.
+Generic dimensionality — support 2D as the primary case, with an N-dimensional generalization.
+Composable API — separate the fitting engine from data representation so users can bring their own matrix types.
+No mandatory allocations in the hot loop — pre-allocate all scratch space before iteration begins.
+
+Module Architecture
+ipf/
+├── lib.rs              // Public API re-exports
+├── types.rs            // Core type definitions, traits
+├── engine.rs           // IPF solver implementation
+├── marginals.rs        // Marginal constraint representation
+├── convergence.rs      // Convergence criteria & diagnostics
+├── error.rs            // Error types
+├── ndim/
+│   ├── mod.rs          // N-dimensional generalization
+│   └── index.rs        // Multi-index iteration utilities
+└── utils.rs            // Numerical helpers (normalization, etc.)
+
+Key Types and Traits
+types.rs — Abstraction over matrix storage
+rust/// Trait for any rectangular data that IPF can operate on.
+/// Allows users to bring ndarray, nalgebra, or flat Vec-backed storage.
+pub trait IpfMatrix: Clone {
+    type Scalar: Float;
+
+    fn shape(&self) -> &[usize];
+    fn get(&self, indices: &[usize]) -> Self::Scalar;
+    fn set(&mut self, indices: &[usize], value: Self::Scalar);
+    fn ndim(&self) -> usize { self.shape().len() }
+
+    /// Compute the sum along a given axis, collapsing it.
+    /// Returns a vector of sums whose length is the product
+    /// of all dimensions *except* the target axis.
+    fn margin(&self, axis: usize) -> Vec<Self::Scalar>;
+}
+Provide a built-in DenseMatrix<T> (row-major Vec<T> with shape metadata) so the library is usable out of the box without pulling in ndarray. Implement IpfMatrix for ndarray::ArrayD<f64> behind an optional ndarray feature flag.
+rustpub struct DenseMatrix<T: Float> {
+    data: Vec<T>,
+    shape: Vec<usize>,
+    strides: Vec<usize>,  // precomputed for fast indexing
+}
+marginals.rs — Constraint specification
+rust/// A single marginal constraint: "the sums along `axis` must equal `targets`."
+pub struct MarginalConstraint<T: Float> {
+    pub axis: usize,
+    pub targets: Vec<T>,
+}
+
+/// Builder for assembling a complete constraint set.
+/// Validates that target totals are consistent across axes at build time.
+pub struct ConstraintSet<T: Float> {
+    constraints: Vec<MarginalConstraint<T>>,
+}
+
+impl<T: Float> ConstraintSet<T> {
+    pub fn new() -> Self;
+    pub fn add(self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError>;
+    pub fn build(self) -> Result<ValidatedConstraints<T>, IpfError>;
+}
+The build() step checks that grand totals implied by each marginal agree (within a tolerance), returning an error early rather than letting the solver diverge.
+convergence.rs — Stopping criteria
+rustpub struct ConvergenceConfig<T: Float> {
+    pub max_iterations: usize,         // default: 1000
+    pub tolerance: T,                  // default: 1e-10
+    pub criterion: ConvergenceCriterion,
+}
+
+pub enum ConvergenceCriterion {
+    /// max |observed_margin - target_margin|
+    MaxAbsDiff,
+    /// sum of squared differences
+    SumSquaredDiff,
+    /// max relative change in any cell between iterations
+    MaxRelativeChange,
+}
+
+pub struct ConvergenceReport<T: Float> {
+    pub converged: bool,
+    pub iterations: usize,
+    pub final_residual: T,
+    pub residual_history: Option<Vec<T>>,  // if diagnostics enabled
+}
+error.rs
+rustpub enum IpfError {
+    /// Marginal grand totals are inconsistent across axes.
+    InconsistentMarginals { axis_a: usize, axis_b: usize, diff: f64 },
+    /// A target marginal contains a negative value.
+    NegativeTarget { axis: usize, index: usize },
+    /// Shape mismatch between matrix and constraint.
+    ShapeMismatch { axis: usize, expected: usize, got: usize },
+    /// Solver did not converge within max_iterations.
+    NotConverged(ConvergenceReport<f64>),
+    /// A zero row/column in the seed has a nonzero target (structurally infeasible).
+    StructuralZero { axis: usize, index: usize },
+}
+
+Engine — The Solver
+engine.rs
+rustpub struct IpfSolver<T: Float> {
+    config: ConvergenceConfig<T>,
+    diagnostics: bool,
+}
+
+impl<T: Float> IpfSolver<T> {
+    pub fn new() -> Self;
+    pub fn with_config(config: ConvergenceConfig<T>) -> Self;
+    pub fn diagnostics(self, enabled: bool) -> Self;
+
+    /// Run IPF in-place on the given matrix.
+    /// This is the primary entry point.
+    pub fn fit<M: IpfMatrix<Scalar = T>>(
+        &self,
+        matrix: &mut M,
+        constraints: &ValidatedConstraints<T>,
+    ) -> Result<ConvergenceReport<T>, IpfError>;
+}
+```
+
+**Algorithm (inner loop):**
+```
+for each iteration:
+    for each constraint (axis, targets):
+        current_margins = matrix.margin(axis)
+        for each slice along axis:
+            if current_margin[i] == 0 and target[i] == 0:
+                skip  // structural zero, fine
+            else if current_margin[i] == 0 and target[i] != 0:
+                return Err(StructuralZero)
+            else:
+                factor = target[i] / current_margin[i]
+                scale all cells in slice `i` along `axis` by `factor`
+    check convergence criterion
+Performance considerations
+Pre-allocated scratch buffers. The fit method should allocate a single Vec<T> for margin computation and a Vec<T> for scaling factors before the loop begins. These get reused every iteration. No allocations inside the hot loop.
+Axis iteration order. For the 2D case, iterate row-major when adjusting row margins and column-major when adjusting column margins to maximize cache locality. For N-D, document that the user-provided axis ordering in ConstraintSet determines the pass order, and recommend listing the axis with the largest stride last.
+SIMD / autovectorization. Keep the inner scaling loop as a simple slice.iter_mut().for_each(|x| *x *= factor) pattern on contiguous slices. This auto-vectorizes well with --release. Don't hand-roll SIMD unless profiling shows it's needed.
+Parallelism. Scaling slices within a single axis pass are independent and could be parallelized with rayon. Gate behind a parallel feature flag. The outer axis loop is inherently sequential.
+
+Ergonomic 2D Convenience API
+Most users will have a 2D table with row and column targets. Provide a top-level function that avoids the full builder ceremony:
+rust/// Fit a 2D matrix to row and column marginal targets.
+pub fn ipf_2d<T: Float>(
+    matrix: &mut DenseMatrix<T>,
+    row_targets: &[T],
+    col_targets: &[T],
+) -> Result<ConvergenceReport<T>, IpfError>;
+
+/// Same, but accepts a flat slice + dimensions and returns the fitted flat Vec.
+pub fn ipf_2d_flat<T: Float>(
+    data: &[T],
+    nrows: usize,
+    ncols: usize,
+    row_targets: &[T],
+    col_targets: &[T],
+) -> Result<(Vec<T>, ConvergenceReport<T>), IpfError>;
+
+Feature Flags
+FlagEffectndarrayIpfMatrix impl for ndarray::ArrayDparallelrayon-based parallelism for slice scalingserdeDerive Serialize/Deserialize on public typesdiagnosticsPer-iteration residual history in ConvergenceReport (small alloc cost)
+Default features: none (the crate is usable with just std).
+
+Numerical Edge Cases to Handle
+
+Structural zeros. A cell that is zero in the seed and whose row and column targets are nonzero is infeasible. Detect and report clearly.
+All-zero slices with zero targets. Valid — skip without division.
+Very small margins. When a current margin is near-epsilon, the scaling factor explodes. Clamp or report. Consider a configurable min_margin threshold that triggers a warning or error.
+NaN/Inf propagation. After each full pass, optionally scan for non-finite values (behind diagnostics flag) and return an error early rather than silently producing garbage.
+
+
+Testing Strategy
+
+Unit tests per module: margin computation, scaling, convergence checks, error detection.
+Property-based tests (via proptest): for any valid seed matrix and consistent marginals, the output margins must match targets within tolerance. Grand total is preserved.
+Known-answer tests: textbook 2D examples (e.g., the classic 2×2 and 3×3 raking examples) with verified outputs.
+Edge case tests: all-zero rows, 1×N matrices, single-constraint (only row targets), very large scaling factors, near-singular cases.
+Convergence regression tests: record iteration counts for fixed inputs to catch performance regressions.
+Benchmarks (criterion): 100×100, 1000×1000, and a 5D tensor case. Compare with/without parallel flag.
+
+
+Public API Surface Summary
+rust// Top-level convenience
+pub fn ipf_2d(...) -> Result<ConvergenceReport, IpfError>;
+pub fn ipf_2d_flat(...) -> Result<(Vec, ConvergenceReport), IpfError>;
+
+// Full API
+pub struct IpfSolver<T>;
+pub struct ConvergenceConfig<T>;
+pub struct ConvergenceReport<T>;
+pub struct ConstraintSet<T>;
+pub struct ValidatedConstraints<T>;
+pub struct DenseMatrix<T>;
+pub trait IpfMatrix;
+pub enum IpfError;
+pub enum ConvergenceCriterion;
+This keeps the public surface small and hard to misuse while leaving room for advanced users to plug in custom matrix types or convergence criteria.
