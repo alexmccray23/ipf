@@ -460,3 +460,184 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use crate::marginals::ConstraintSet;
+    use crate::types::DenseMatrix;
+    use proptest::prelude::*;
+
+    // Generate a positive f64 in a reasonable range for IPF
+    fn positive_value() -> impl Strategy<Value = f64> {
+        (0.1f64..100.0f64)
+    }
+
+    // Generate consistent row and column targets for a given matrix size
+    fn consistent_targets(nrows: usize, ncols: usize) -> impl Strategy<Value = (Vec<f64>, Vec<f64>)> {
+        // Generate row targets
+        proptest::collection::vec(positive_value(), nrows)
+            .prop_flat_map(move |row_targets| {
+                let grand_total: f64 = row_targets.iter().sum();
+                // Generate column targets that sum to the same grand total
+                // by generating n-1 values and computing the last one
+                proptest::collection::vec(positive_value(), ncols - 1)
+                    .prop_map(move |mut col_targets| {
+                        let partial_sum: f64 = col_targets.iter().sum();
+                        let last_col = grand_total - partial_sum;
+                        // Ensure the last value is positive
+                        if last_col > 0.0 {
+                            col_targets.push(last_col);
+                            (row_targets.clone(), col_targets)
+                        } else {
+                            // Fallback: scale to make it work
+                            let scale = grand_total / (partial_sum + 1.0);
+                            col_targets.iter_mut().for_each(|x| *x *= scale);
+                            col_targets.push(grand_total - col_targets.iter().sum::<f64>());
+                            (row_targets.clone(), col_targets)
+                        }
+                    })
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn prop_ipf_converges_and_matches_targets(
+            nrows in 2usize..10,
+            ncols in 2usize..10,
+            (row_targets, col_targets) in (2usize..10, 2usize..10)
+                .prop_flat_map(|(nr, nc)| consistent_targets(nr, nc).prop_map(move |t| (nr, nc, t)))
+                .prop_filter("size matches", |(nr, nc, (rt, ct))| rt.len() == *nr && ct.len() == *nc)
+                .prop_map(|(nr, nc, t)| t)
+        ) {
+            // Generate a random seed matrix with positive values
+            let nrows = row_targets.len();
+            let ncols = col_targets.len();
+            let size = nrows * ncols;
+            let seed_data: Vec<f64> = (0..size).map(|i| 1.0 + (i as f64) * 0.5).collect();
+            let mut matrix = DenseMatrix::from_shape_vec(
+                vec![nrows, ncols],
+                seed_data,
+            ).expect("Failed to create matrix");
+
+            // Build constraints
+            let constraints = ConstraintSet::new()
+                .add(1, row_targets.clone()).expect("Failed to add row constraint")
+                .add(0, col_targets.clone()).expect("Failed to add col constraint")
+                .build().expect("Failed to build constraints");
+
+            // Run IPF
+            let solver = IpfSolver::new();
+            let report = solver.fit(&mut matrix, &constraints).expect("IPF failed to converge");
+
+            // Verify convergence
+            prop_assert!(report.converged, "IPF did not converge");
+
+            // Verify row margins match targets
+            let actual_row_margins = matrix.margin(1);
+            for (i, (&actual, &target)) in actual_row_margins.iter().zip(&row_targets).enumerate() {
+                prop_assert!(
+                    (actual - target).abs() < 1e-6,
+                    "Row {} margin mismatch: got {}, expected {}",
+                    i, actual, target
+                );
+            }
+
+            // Verify column margins match targets
+            let actual_col_margins = matrix.margin(0);
+            for (j, (&actual, &target)) in actual_col_margins.iter().zip(&col_targets).enumerate() {
+                prop_assert!(
+                    (actual - target).abs() < 1e-6,
+                    "Column {} margin mismatch: got {}, expected {}",
+                    j, actual, target
+                );
+            }
+
+            // Verify all values remain non-negative
+            for i in 0..nrows {
+                for j in 0..ncols {
+                    let val = matrix.get(&[i, j]);
+                    prop_assert!(val >= 0.0, "Negative value at [{}, {}]: {}", i, j, val);
+                }
+            }
+        }
+
+        #[test]
+        fn prop_ipf_preserves_grand_total(
+            (row_targets, col_targets) in (2usize..8, 2usize..8)
+                .prop_flat_map(|(nr, nc)| consistent_targets(nr, nc))
+        ) {
+            let nrows = row_targets.len();
+            let ncols = col_targets.len();
+            let size = nrows * ncols;
+            let seed_data: Vec<f64> = (0..size).map(|i| 1.0 + (i as f64) * 0.3).collect();
+
+            let mut matrix = DenseMatrix::from_shape_vec(
+                vec![nrows, ncols],
+                seed_data.clone(),
+            ).expect("Failed to create matrix");
+
+            let expected_grand_total: f64 = row_targets.iter().sum();
+
+            let constraints = ConstraintSet::new()
+                .add(1, row_targets.clone()).expect("Failed to add row constraint")
+                .add(0, col_targets.clone()).expect("Failed to add col constraint")
+                .build().expect("Failed to build constraints");
+
+            let solver = IpfSolver::new();
+            solver.fit(&mut matrix, &constraints).expect("IPF failed");
+
+            // Compute grand total from the fitted matrix
+            let mut grand_total = 0.0;
+            for i in 0..nrows {
+                for j in 0..ncols {
+                    grand_total += matrix.get(&[i, j]);
+                }
+            }
+
+            prop_assert!(
+                (grand_total - expected_grand_total).abs() < 1e-5,
+                "Grand total mismatch: got {}, expected {}",
+                grand_total, expected_grand_total
+            );
+        }
+
+        #[test]
+        fn prop_ipf_handles_uniform_seed(
+            uniform_value in 0.1f64..10.0f64,
+            (row_targets, col_targets) in (2usize..10, 2usize..10)
+                .prop_flat_map(|(nr, nc)| consistent_targets(nr, nc))
+        ) {
+            let nrows = row_targets.len();
+            let ncols = col_targets.len();
+            // Create uniform seed matrix
+            let size = nrows * ncols;
+            let seed_data = vec![uniform_value; size];
+            let mut matrix = DenseMatrix::from_shape_vec(
+                vec![nrows, ncols],
+                seed_data,
+            ).expect("Failed to create matrix");
+
+            let constraints = ConstraintSet::new()
+                .add(1, row_targets.clone()).expect("Failed to add row constraint")
+                .add(0, col_targets.clone()).expect("Failed to add col constraint")
+                .build().expect("Failed to build constraints");
+
+            let solver = IpfSolver::new();
+            let report = solver.fit(&mut matrix, &constraints).expect("IPF failed");
+
+            prop_assert!(report.converged, "IPF did not converge on uniform seed");
+
+            // Verify margins
+            let actual_row_margins = matrix.margin(1);
+            for (&actual, &target) in actual_row_margins.iter().zip(&row_targets) {
+                prop_assert!((actual - target).abs() < 1e-6);
+            }
+
+            let actual_col_margins = matrix.margin(0);
+            for (&actual, &target) in actual_col_margins.iter().zip(&col_targets) {
+                prop_assert!((actual - target).abs() < 1e-6);
+            }
+        }
+    }
+}
