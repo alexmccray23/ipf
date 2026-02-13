@@ -2,7 +2,7 @@ use num_traits::Float;
 
 use crate::convergence::{ConvergenceConfig, ConvergenceCriterion, ConvergenceReport};
 use crate::error::IpfError;
-use crate::marginals::{MarginalConstraint, ValidatedConstraints};
+use crate::marginals::{ConstraintSet, MarginalConstraint, ValidatedConstraints};
 use crate::types::{DenseMatrix, IpfMatrix};
 
 // ---------------------------------------------------------------------------
@@ -504,23 +504,38 @@ impl<T: Float> IpfSolver<T> {
 }
 
 /// Fit a 2D matrix to row and column marginal targets.
+///
+/// Row targets correspond to axis 1 (row sums), column targets to axis 0
+/// (column sums). The matrix is modified in-place.
 pub fn ipf_2d<T: Float>(
-    _matrix: &mut DenseMatrix<T>,
-    _row_targets: &[T],
-    _col_targets: &[T],
+    matrix: &mut DenseMatrix<T>,
+    row_targets: &[T],
+    col_targets: &[T],
 ) -> Result<ConvergenceReport<T>, IpfError<T>> {
-    todo!()
+    let constraints = ConstraintSet::new()
+        .add(1, row_targets.to_vec())?
+        .add(0, col_targets.to_vec())?
+        .build()?;
+    IpfSolver::new().fit(matrix, &constraints)
 }
 
 /// Same, but accepts a flat slice + dimensions and returns the fitted flat Vec.
 pub fn ipf_2d_flat<T: Float>(
-    _data: &[T],
-    _nrows: usize,
-    _ncols: usize,
-    _row_targets: &[T],
-    _col_targets: &[T],
-) -> Result<ConvergenceReport<T>, IpfError<T>> {
-    todo!()
+    data: &[T],
+    nrows: usize,
+    ncols: usize,
+    row_targets: &[T],
+    col_targets: &[T],
+) -> Result<(Vec<T>, ConvergenceReport<T>), IpfError<T>> {
+    let mut matrix = DenseMatrix::from_shape_vec(vec![nrows, ncols], data.to_vec())
+        .map_err(|_| IpfError::ShapeMismatch {
+            axis: 0,
+            expected: nrows * ncols,
+            got: data.len(),
+        })?;
+    let report = ipf_2d(&mut matrix, row_targets, col_targets)?;
+    let fitted = matrix.flat_data().unwrap().to_vec();
+    Ok((fitted, report))
 }
 
 #[cfg(test)]
