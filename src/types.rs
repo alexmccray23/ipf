@@ -168,32 +168,18 @@ impl<T: Float> DenseMatrix<T> {
             return 0;
         }
 
-        // N-D general: unflatten margin_idx using margin strides, then
-        // map back to full coordinates (insert 0 at axis position).
-        let mut margin_strides = Vec::with_capacity(ndim - 1);
-        let mut acc = 1usize;
-        // Build margin strides in reverse (row-major).
+        // N-D general: decompose margin_idx from the rightmost dimension
+        // inward (row-major order), skipping `axis`. This is equivalent to
+        // unflattening with margin strides, but avoids allocating them.
+        let mut remaining = margin_idx;
+        let mut offset = 0usize;
         for d in (0..ndim).rev() {
             if d == axis {
                 continue;
             }
-            margin_strides.push(acc);
-            acc *= self.shape[d];
-        }
-        margin_strides.reverse();
-
-        let mut remaining = margin_idx;
-        let mut offset = 0usize;
-        let mut stride_pos = 0;
-        for d in 0..ndim {
-            if d == axis {
-                // coordinate is 0 along the summed axis
-                continue;
-            }
-            let coord = remaining / margin_strides[stride_pos];
-            remaining %= margin_strides[stride_pos];
+            let coord = remaining % self.shape[d];
+            remaining /= self.shape[d];
             offset += coord * self.strides[d];
-            stride_pos += 1;
         }
         offset
     }
