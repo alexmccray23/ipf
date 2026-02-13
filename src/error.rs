@@ -1,7 +1,6 @@
-use num_traits::Float;
-
 use crate::convergence::ConvergenceReport;
 
+#[derive(Debug)]
 pub enum IpfError {
     /// Marginal grand totals are inconsistent across axes.
     InconsistentMarginals { axis_a: usize, axis_b: usize, diff: f64 },

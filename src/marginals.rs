@@ -16,13 +16,60 @@ pub struct ConstraintSet<T: Float> {
 
 impl<T: Float> ConstraintSet<T> {
     pub fn new() -> Self {
-        todo!()
+        Self {
+            constraints: Vec::new(),
+        }
     }
-    pub fn add(self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError> {
-        todo!()
+    pub fn add(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError> {
+        // Validate: no negative targets
+        for (index, &target) in targets.iter().enumerate() {
+            if target < T::zero() {
+                return Err(IpfError::NegativeTarget { axis, index });
+            }
+        }
+
+        // Add the constraint
+        self.constraints.push(MarginalConstraint { axis, targets });
+        Ok(self)
     }
-    pub fn build(self) -> Result<T, IpfError> {
-        todo!()
+    pub fn build(self) -> Result<ValidatedConstraints<T>, IpfError> {
+        // Handle empty constraint set
+        if self.constraints.is_empty() {
+            return Ok(ValidatedConstraints {
+                constraints: Vec::new(),
+                grand_total: T::zero(),
+            });
+        }
+
+        // Compute grand total from first constraint
+        let first_total: T = self.constraints[0]
+            .targets
+            .iter()
+            .fold(T::zero(), |acc, &x| acc + x);
+
+        // Validate that all constraints have the same grand total
+        // Use a relative tolerance for floating-point comparison
+        let tolerance = T::from(1e-10).unwrap();
+
+        for constraint in self.constraints.iter().skip(1) {
+            let total: T = constraint.targets.iter().fold(T::zero(), |acc, &x| acc + x);
+            let diff = (total - first_total).abs();
+
+            // Check if difference is significant
+            if diff > tolerance {
+                return Err(IpfError::InconsistentMarginals {
+                    axis_a: self.constraints[0].axis,
+                    axis_b: constraint.axis,
+                    diff: diff.to_f64().unwrap(),
+                });
+            }
+        }
+
+        // All constraints are consistent
+        Ok(ValidatedConstraints {
+            constraints: self.constraints,
+            grand_total: first_total,
+        })
     }
 }
 
@@ -37,12 +84,146 @@ pub struct ValidatedConstraints<T: Float> {
 impl<T: Float> ValidatedConstraints<T> {
     // No public constructor - only ConsraintSet::build() can produce this.
     pub fn constraints(&self) -> &[MarginalConstraint<T>] {
-        todo!()
+        &self.constraints
     }
-    pub fn grand_tota(&self) -> T {
-        todo!()
+    pub fn grand_total(&self) -> T {
+        self.grand_total
     }
     pub fn num_axes(&self) -> usize {
-        todo!()
+        self.constraints.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_constraint_set_new() {
+        let cs = ConstraintSet::<f64>::new();
+        // Should create an empty constraint set
+        // We can't directly inspect it, but we should be able to build it
+        let result = cs.build();
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_add_single_constraint() {
+        let cs = ConstraintSet::<f64>::new();
+        let result = cs.add(0, vec![10.0, 20.0, 30.0]);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_add_constraint_with_negative_target() {
+        let cs = ConstraintSet::<f64>::new();
+        let result = cs.add(0, vec![10.0, -5.0, 30.0]);
+        assert!(result.is_err());
+        match result {
+            Err(IpfError::NegativeTarget { axis, index }) => {
+                assert_eq!(axis, 0);
+                assert_eq!(index, 1);
+            }
+            _ => panic!("Expected NegativeTarget error"),
+        }
+    }
+
+    #[test]
+    fn test_add_multiple_constraints() {
+        let cs = ConstraintSet::<f64>::new();
+        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add(1, vec![15.0, 15.0]).expect("Failed to add axis 1");
+        let result = cs.build();
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_inconsistent_marginals() {
+        let cs = ConstraintSet::<f64>::new();
+        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add(1, vec![10.0, 15.0]).expect("Failed to add axis 1");
+        let result = cs.build();
+        assert!(result.is_err());
+        match result {
+            Err(IpfError::InconsistentMarginals {
+                axis_a,
+                axis_b,
+                diff,
+            }) => {
+                assert_eq!(axis_a, 0);
+                assert_eq!(axis_b, 1);
+                assert!((diff - 5.0).abs() < 1e-10);
+            }
+            _ => panic!("Expected InconsistentMarginals error"),
+        }
+    }
+
+    #[test]
+    fn test_validated_constraints_getters() {
+        let cs = ConstraintSet::<f64>::new();
+        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add(1, vec![15.0, 15.0]).expect("Failed to add axis 1");
+        let validated = cs.build().expect("Failed to build");
+
+        // Test grand_total
+        assert!((validated.grand_total() - 30.0).abs() < 1e-10);
+
+        // Test num_axes
+        assert_eq!(validated.num_axes(), 2);
+
+        // Test constraints
+        let constraints = validated.constraints();
+        assert_eq!(constraints.len(), 2);
+        assert_eq!(constraints[0].axis, 0);
+        assert_eq!(constraints[0].targets, vec![10.0, 20.0]);
+        assert_eq!(constraints[1].axis, 1);
+        assert_eq!(constraints[1].targets, vec![15.0, 15.0]);
+    }
+
+    #[test]
+    fn test_zero_targets() {
+        // Zero targets should be valid
+        let cs = ConstraintSet::<f64>::new();
+        let cs = cs.add(0, vec![0.0, 0.0]).expect("Failed to add axis 0");
+        let result = cs.build();
+        assert!(result.is_ok());
+        let validated = result.unwrap();
+        assert!((validated.grand_total() - 0.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_single_constraint() {
+        // Single constraint should build successfully
+        let cs = ConstraintSet::<f64>::new();
+        let cs = cs.add(0, vec![5.0, 10.0, 15.0]).expect("Failed to add axis 0");
+        let result = cs.build();
+        assert!(result.is_ok());
+        let validated = result.unwrap();
+        assert_eq!(validated.num_axes(), 1);
+        assert!((validated.grand_total() - 30.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_very_small_tolerance() {
+        // Differences within tolerance should pass
+        let cs = ConstraintSet::<f64>::new();
+        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        // Add a constraint with a tiny difference (within 1e-10 tolerance)
+        let cs = cs
+            .add(1, vec![15.0, 15.0 + 1e-11])
+            .expect("Failed to add axis 1");
+        let result = cs.build();
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_empty_targets() {
+        // Empty targets vector should be valid
+        let cs = ConstraintSet::<f64>::new();
+        let cs = cs.add(0, vec![]).expect("Failed to add axis 0");
+        let result = cs.build();
+        assert!(result.is_ok());
+        let validated = result.unwrap();
+        assert!((validated.grand_total() - 0.0).abs() < 1e-10);
     }
 }
