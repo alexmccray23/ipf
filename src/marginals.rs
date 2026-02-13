@@ -3,6 +3,7 @@ use num_traits::Float;
 use crate::error::IpfError;
 
 /// A single marginal constaint: "The sums along `axis` must equal `targets`."
+#[derive(Clone)]
 pub struct MarginalConstraint<T: Float> {
     pub axis: usize,
     pub targets: Vec<T>,
@@ -10,6 +11,7 @@ pub struct MarginalConstraint<T: Float> {
 
 /// Builder for assembling a complete constraint set.
 /// Validates that target totals are consistent across axes at build time.
+#[derive(Clone)]
 pub struct ConstraintSet<T: Float> {
     constraints: Vec<MarginalConstraint<T>>,
 }
@@ -32,7 +34,14 @@ impl<T: Float> ConstraintSet<T> {
         self.constraints.push(MarginalConstraint { axis, targets });
         Ok(self)
     }
+    /// Build ValidatedConstraints with default tolerance (1e-10).
     pub fn build(self) -> Result<ValidatedConstraints<T>, IpfError> {
+        let default_tolerance = T::from(1e-10).unwrap();
+        self.build_with_tolerance(default_tolerance)
+    }
+
+    /// Build ValidatedConstraints with a custom tolerance for grand total validation.
+    pub fn build_with_tolerance(self, tolerance: T) -> Result<ValidatedConstraints<T>, IpfError> {
         // Handle empty constraint set
         if self.constraints.is_empty() {
             return Ok(ValidatedConstraints {
@@ -48,9 +57,6 @@ impl<T: Float> ConstraintSet<T> {
             .fold(T::zero(), |acc, &x| acc + x);
 
         // Validate that all constraints have the same grand total
-        // Use a relative tolerance for floating-point comparison
-        let tolerance = T::from(1e-10).unwrap();
-
         for constraint in self.constraints.iter().skip(1) {
             let total: T = constraint.targets.iter().fold(T::zero(), |acc, &x| acc + x);
             let diff = (total - first_total).abs();
@@ -225,5 +231,37 @@ mod tests {
         assert!(result.is_ok());
         let validated = result.unwrap();
         assert!((validated.grand_total() - 0.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_build_with_custom_tolerance() {
+        // Test with a looser tolerance
+        let cs = ConstraintSet::<f64>::new();
+        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add(1, vec![15.0, 15.01]).expect("Failed to add axis 1");
+
+        // Should fail with default tight tolerance
+        let result_default = cs.clone().build();
+        assert!(result_default.is_err());
+
+        // Should pass with looser tolerance
+        let result_loose = cs.build_with_tolerance(0.1);
+        assert!(result_loose.is_ok());
+    }
+
+    #[test]
+    fn test_build_with_tight_tolerance() {
+        // Test with a tighter tolerance than default
+        let cs = ConstraintSet::<f64>::new();
+        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add(1, vec![15.0, 15.0 + 1e-11]).expect("Failed to add axis 1");
+
+        // Should pass with default tolerance (1e-10)
+        let result_default = cs.clone().build();
+        assert!(result_default.is_ok());
+
+        // Should fail with tighter tolerance
+        let result_tight = cs.build_with_tolerance(1e-12);
+        assert!(result_tight.is_err());
     }
 }

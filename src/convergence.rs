@@ -1,13 +1,23 @@
 use num_traits::Float;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ConvergenceConfig<T: Float> {
     pub max_iterations: usize, // default: 1000
     pub tolerance: T,
     pub criterion: ConvergenceCriterion,
 }
 
-#[derive(Debug)]
+impl<T: Float> Default for ConvergenceConfig<T> {
+    fn default() -> Self {
+        Self {
+            max_iterations: 1000,
+            tolerance: T::from(1e-10).unwrap(),
+            criterion: ConvergenceCriterion::MaxAbsDiff,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ConvergenceCriterion {
     /// max |observed_margin - target_margin|
     MaxAbsDiff,
