@@ -1,6 +1,6 @@
 /// Trait for any rectangular data that IPF can operate on.
 /// Alows users to bring ndarray, nalgebra, or flat Vec-backed storage.
-use num_traits::Float;
+use num_traits::{Float, Zero};
 
 pub trait IpfMatrix: Clone {
     type Scalar: Float;
@@ -12,10 +12,49 @@ pub trait IpfMatrix: Clone {
         self.shape().len()
     }
 
-    /// Compute the sum along a given axis, collapsing it.
-    /// Returns a vector of sums whose length is the product
-    /// of all dimensions *except* the target axis.
-    fn margin(&self, axis: usize) -> Vec<Self::Scalar>;
+    /// Compute the sum along `axis`, writing results into `buf`.
+    ///
+    /// `buf.len()` must equal the product of all dimensions except `axis`.
+    /// This is the zero-allocation version of `margin()`.
+    fn margin_into(&self, axis: usize, buf: &mut [Self::Scalar]);
+
+    /// Allocating convenience wrapper (used in convergence checks where
+    /// the allocation cost is negligible relative to the iteration cost).
+    fn margin(&self, axis: usize) -> Vec<Self::Scalar> {
+        let len: usize = self.shape().iter().enumerate()
+            .filter(|&(d, _)| d != axis)
+            .map(|(_, &s)| s)
+            .product();
+        let mut buf = vec![Self::Scalar::zero(); len];
+        self.margin_into(axis, &mut buf);
+        buf
+    }
+
+    /// Returns true if `scale_axis_slice` provides a fast contiguous-memory
+    /// implementation for this axis. Default: false (use generic path).
+    fn supports_fast_axis_scale(&self, _axis: usize) -> bool {
+        false
+    }
+
+    /// Scale every element in the slice identified by fixing the margin
+    /// position `slice_index` along all axes *except* `axis`, then sweeping
+    /// through `axis`.
+    ///
+    /// For a `DenseMatrix` in row-major layout:
+    ///   - axis=1 (scale a row): the row is contiguous → memcpy-friendly
+    ///   - axis=0 (scale a column): stride access, still fast but not contiguous
+    ///
+    /// Implementors should override this + `supports_fast_axis_scale` when
+    /// they can provide a faster path than element-wise get/set.
+    fn scale_axis_slice(&mut self, axis: usize, slice_index: usize, factor: Self::Scalar) {
+        // Default implementation: fall back to get/set.
+        // This is intentionally left as a no-op panic; implementations that
+        // return `true` from `supports_fast_axis_scale` MUST override this.
+        let _ = (axis, slice_index, factor);
+        unimplemented!(
+            "scale_axis_slice must be implemented when supports_fast_axis_scale returns true"
+        );
+    }
 }
 
 pub struct DenseMatrix<T: Float> {
@@ -113,7 +152,7 @@ impl<T: Float> IpfMatrix for DenseMatrix<T> {
         self.data[idx] = value;
     }
 
-    fn margin(&self, axis: usize) -> Vec<Self::Scalar> {
+    fn margin_into(&self, axis: usize, buf: &mut [Self::Scalar]) {
         assert!(axis < self.ndim(), "Axis out of bounds");
 
         // Compute the shape of the result (all dimensions except axis)
@@ -130,7 +169,12 @@ impl<T: Float> IpfMatrix for DenseMatrix<T> {
         }
 
         let result_len: usize = result_shape.iter().product();
-        let mut result = vec![T::zero(); result_len];
+        assert_eq!(buf.len(), result_len, "Buffer length mismatch");
+
+        // Initialize buffer to zero
+        for val in buf.iter_mut() {
+            *val = T::zero();
+        }
 
         // Compute strides for the result shape
         let result_strides = Self::compute_strides(&result_shape);
@@ -157,10 +201,8 @@ impl<T: Float> IpfMatrix for DenseMatrix<T> {
                 .sum();
 
             // Add this element to the result
-            result[result_idx] = result[result_idx] + self.data[flat_idx];
+            buf[result_idx] = buf[result_idx] + self.data[flat_idx];
         }
-
-        result
     }
 }
 

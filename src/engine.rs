@@ -1,9 +1,83 @@
 use num_traits::Float;
 
-use crate::convergence::{ConvergenceConfig, ConvergenceReport};
+use crate::convergence::{ConvergenceConfig, ConvergenceCriterion, ConvergenceReport};
 use crate::error::IpfError;
-use crate::marginals::ValidatedConstraints;
+use crate::marginals::{MarginalConstraint, ValidatedConstraints};
 use crate::types::{DenseMatrix, IpfMatrix};
+
+// ---------------------------------------------------------------------------
+// Scratch buffers: one allocation before the loop, zero inside it.
+// ---------------------------------------------------------------------------
+
+/// All mutable working memory for the solver, allocated once in `fit()`.
+struct ScratchBuffers<T: Float> {
+    /// Reusable buffer for margin computation (avoids Vec alloc per call).
+    /// Sized to the largest margin across all constraints.
+    margin_buf: Vec<T>,
+
+    /// Scaling factors buffer, same size as margin_buf.
+    factor_buf: Vec<T>,
+
+    /// N-dimensional index scratch space (len == ndim).
+    index_buf: Vec<usize>,
+
+    /// Flat copy of previous iteration's matrix, only allocated when the
+    /// convergence criterion is `MaxRelativeChange`.
+    prev_cells: Option<Vec<T>>,
+
+    /// Per-iteration residuals, only allocated when diagnostics are on.
+    residual_history: Option<Vec<T>>,
+}
+
+impl<T: Float> ScratchBuffers<T> {
+    fn new(
+        shape: &[usize],
+        constraints: &ValidatedConstraints<T>,
+        criterion: &ConvergenceCriterion,
+        diagnostics: bool,
+    ) -> Self {
+        let max_margin_len = constraints
+            .constraints()
+            .iter()
+            .map(|c| {
+                shape
+                    .iter()
+                    .enumerate()
+                    .filter(|&(d, _)| d != c.axis)
+                    .map(|(_, &s)| s)
+                    .product::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+
+        let max_target_len = constraints
+            .constraints()
+            .iter()
+            .map(|c| c.targets.len())
+            .max()
+            .unwrap_or(0);
+
+        let margin_len = max_margin_len.max(max_target_len);
+
+        let total_cells: usize = shape.iter().product();
+        let prev_cells = match criterion {
+            ConvergenceCriterion::MaxRelativeChange => Some(vec![T::zero(); total_cells]),
+            _ => None,
+        };
+
+        Self {
+            margin_buf: vec![T::zero(); margin_len],
+            factor_buf: vec![T::zero(); margin_len],
+            index_buf: vec![0usize; shape.len()],
+            prev_cells,
+            residual_history: if diagnostics { Some(Vec::new()) } else { None },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Solver
+// ---------------------------------------------------------------------------
 
 pub struct IpfSolver<T: Float> {
     config: ConvergenceConfig<T>,
@@ -34,36 +108,50 @@ impl<T: Float> IpfSolver<T> {
         &self,
         matrix: &mut M,
         constraints: &ValidatedConstraints<T>,
-    ) -> Result<ConvergenceReport<T>, IpfError> {
-        // Pre-allocate scratch buffers (invariant across iterations)
+    ) -> Result<ConvergenceReport<T>, IpfError<T>> {
         let shape = matrix.shape().to_vec();
-        let strides = Self::compute_strides(&shape);
+        let _ndim = shape.len();
 
-        // Pre-allocate residual history if diagnostics enabled
-        let mut residual_history = if self.diagnostics {
-            Some(Vec::new())
-        } else {
-            None
-        };
+        // Validate constraint shapes against matrix up front.
+        for c in constraints.constraints() {
+            Self::validate_constraint_shape(c, &shape)?;
+        }
 
-        let mut iterations = 0;
+        let mut scratch = ScratchBuffers::new(
+            &shape,
+            constraints,
+            &self.config.criterion,
+            self.diagnostics,
+        );
+
+        let mut iterations = 0usize;
         let mut converged = false;
         let mut final_residual = T::infinity();
 
-        // Main iteration loop
         for iter in 0..self.config.max_iterations {
             iterations = iter + 1;
 
-            // Apply each constraint
-            for constraint in constraints.constraints() {
-                self.apply_constraint(matrix, constraint, &shape)?;
+            // Snapshot cells *before* this iteration if we need relative change.
+            if let Some(ref mut prev) = scratch.prev_cells {
+                Self::snapshot_cells(matrix, prev, &shape);
             }
 
-            // Check convergence
-            let residual = self.compute_residual(matrix, constraints);
+            // Apply each marginal constraint in order.
+            for constraint in constraints.constraints() {
+                self.apply_constraint(matrix, constraint, &shape, &mut scratch)?;
+            }
+
+            // Early divergence detection: scan for NaN/Inf after each full pass.
+            // Gated behind diagnostics to avoid the scan cost in production.
+            if self.diagnostics {
+                Self::check_finite(matrix, &shape, &mut scratch.index_buf)?;
+            }
+
+            // Compute residual and test convergence.
+            let residual = self.compute_residual(matrix, constraints, &scratch, &shape);
             final_residual = residual;
 
-            if let Some(ref mut history) = residual_history {
+            if let Some(ref mut history) = scratch.residual_history {
                 history.push(residual);
             }
 
@@ -73,23 +161,21 @@ impl<T: Float> IpfSolver<T> {
             }
         }
 
-        // Return error if not converged
         if !converged {
-            return Err(IpfError::NotConverged(ConvergenceReport {
+            let report = ConvergenceReport {
                 converged: false,
                 iterations,
-                final_residual: final_residual.to_f64().unwrap(),
-                residual_history: residual_history.map(|v| {
-                    v.into_iter().map(|x| x.to_f64().unwrap()).collect()
-                }),
-            }));
+                final_residual,
+                residual_history: scratch.residual_history,
+            };
+            return Err(IpfError::NotConverged(report));
         }
 
         Ok(ConvergenceReport {
             converged,
             iterations,
             final_residual,
-            residual_history,
+            residual_history: scratch.residual_history,
         })
     }
 
@@ -97,72 +183,113 @@ impl<T: Float> IpfSolver<T> {
     fn apply_constraint<M: IpfMatrix<Scalar = T>>(
         &self,
         matrix: &mut M,
-        constraint: &crate::marginals::MarginalConstraint<T>,
+        constraint: &MarginalConstraint<T>,
         shape: &[usize],
-    ) -> Result<(), IpfError> {
-        // PERF: margin() allocates a new Vec on each call. For a 1000-iteration
-        // solve with 2 constraints, that's 2000 allocations. Future optimization:
-        // add margin_into(&self, axis, buf: &mut [T]) to the trait, or specialize
-        // 2D to compute margins inline without the trait call.
-        let current_margins = matrix.margin(constraint.axis);
+        scratch: &mut ScratchBuffers<T>,
+    ) -> Result<(), IpfError<T>> {
+        let axis = constraint.axis;
+        let margin_len = constraint.targets.len();
 
-        // For each position in the margin, scale the corresponding slice
-        for (i, (&target, &current)) in constraint.targets.iter().zip(&current_margins).enumerate() {
-            // Handle structural zeros
+        // Compute current margins into pre-allocated buffer (zero-alloc).
+        matrix.margin_into(axis, &mut scratch.margin_buf[..margin_len]);
+
+        // Compute scaling factors in bulk, checking for structural zeros.
+        for i in 0..margin_len {
+            let target = constraint.targets[i];
+            let current = scratch.margin_buf[i];
+
             if current == T::zero() {
                 if target != T::zero() {
-                    return Err(IpfError::StructuralZero {
-                        axis: constraint.axis,
-                        index: i,
-                    });
+                    return Err(IpfError::StructuralZero { axis, index: i });
                 }
-                // Both zero - skip scaling
-                continue;
+                // Both zero — factor is irrelevant, set to 1 to avoid 0/0.
+                scratch.factor_buf[i] = T::one();
+            } else {
+                scratch.factor_buf[i] = target / current;
             }
+        }
 
-            // Compute scaling factor
-            let factor = target / current;
-
-            // Scale the slice for this margin position
-            self.scale_slice_perpendicular(matrix, constraint.axis, i, factor, shape);
+        // Apply factors. Try the fast path first: if the matrix supports
+        // contiguous slice scaling along this axis, use that (autovectorizes).
+        // Otherwise fall back to the generic N-D element-wise path.
+        if matrix.supports_fast_axis_scale(axis) {
+            for i in 0..margin_len {
+                let factor = scratch.factor_buf[i];
+                if factor == T::one() {
+                    continue; // skip no-ops (structural zeros, already-matched slices)
+                }
+                matrix.scale_axis_slice(axis, i, factor);
+            }
+        } else {
+            self.apply_factors_generic(
+                matrix,
+                axis,
+                &scratch.factor_buf[..margin_len],
+                shape,
+                &mut scratch.index_buf,
+            );
         }
 
         Ok(())
     }
 
-    /// Scale all cells in a slice for the given margin axis.
-    ///
-    /// margin(axis) sums along that axis, producing one value per position
-    /// in the other dimensions. To adjust those values, we fix the non-summed
-    /// dimensions and sweep through the summed axis.
-    ///
-    /// For 2D: margin(0) sums over rows → fix column, sweep rows
-    ///         margin(1) sums over columns → fix row, sweep columns
-    fn scale_slice_perpendicular<M: IpfMatrix<Scalar = T>>(
+    /// Generic N-dimensional factor application. Works for any `IpfMatrix`
+    /// regardless of memory layout, but goes through `get`/`set` per element.
+    fn apply_factors_generic<M: IpfMatrix<Scalar = T>>(
         &self,
         matrix: &mut M,
         axis: usize,
-        slice_index: usize,
-        factor: T,
+        factors: &[T],
         shape: &[usize],
+        index_buf: &mut [usize],
     ) {
         let ndim = shape.len();
-        assert_eq!(ndim, 2, "Currently only 2D matrices are supported");
 
-        // Pre-allocate indices vector (one allocation, reused)
-        let mut indices = vec![0; ndim];
+        // We iterate over every cell in the matrix. For each cell, the
+        // coordinate along the *non-axis* dimensions determines which
+        // factor to apply. We use the "margin index" — the position in
+        // the flattened margin — to look up the factor.
+        //
+        // For 2D this is trivial: margin(0) → factor index is the column,
+        // margin(1) → factor index is the row.
+        //
+        // For N-D: the margin index is the cell's position in the sub-array
+        // formed by removing `axis` from the shape.
 
-        // Fix the non-summed axis, iterate over the summed axis
-        // For 2D: margin(0) sums over dim 0 → fix dim 1 = slice_index, sweep dim 0
-        //         margin(1) sums over dim 1 → fix dim 0 = slice_index, sweep dim 1
-        let fixed_axis = 1 - axis;  // the dimension we pin
-        indices[fixed_axis] = slice_index;
+        // Total number of elements.
+        let total: usize = shape.iter().product();
 
-        // Sweep through the summed axis
-        for j in 0..shape[axis] {
-            indices[axis] = j;
-            let val = matrix.get(&indices);
-            matrix.set(&indices, val * factor);
+        // Strides for the "margin shape" (shape with `axis` removed).
+        let margin_shape: Vec<usize> = shape
+            .iter()
+            .enumerate()
+            .filter(|&(d, _)| d != axis)
+            .map(|(_, &s)| s)
+            .collect();
+        let margin_strides = Self::compute_strides(&margin_shape);
+
+        for flat in 0..total {
+            // Decompose flat index into N-D coordinates.
+            Self::unflatten(flat, shape, index_buf);
+
+            // Compute the margin index from coordinates on all axes except `axis`.
+            let mut margin_idx = 0usize;
+            let mut stride_pos = 0;
+            for d in 0..ndim {
+                if d == axis {
+                    continue;
+                }
+                margin_idx += index_buf[d] * margin_strides[stride_pos];
+                stride_pos += 1;
+            }
+
+            let factor = factors[margin_idx];
+            if factor == T::one() {
+                continue;
+            }
+
+            let val = matrix.get(index_buf);
+            matrix.set(index_buf, val * factor);
         }
     }
 
@@ -180,61 +307,152 @@ impl<T: Float> IpfSolver<T> {
         &self,
         matrix: &M,
         constraints: &ValidatedConstraints<T>,
+        scratch: &ScratchBuffers<T>,
+        shape: &[usize],
     ) -> T {
-        use crate::convergence::ConvergenceCriterion;
-
         match self.config.criterion {
-            ConvergenceCriterion::MaxAbsDiff => {
-                let mut max_diff = T::zero();
-                for constraint in constraints.constraints() {
-                    let current_margins = matrix.margin(constraint.axis);
-                    for (&target, &current) in constraint.targets.iter().zip(&current_margins) {
-                        let diff = (target - current).abs();
-                        if diff > max_diff {
-                            max_diff = diff;
-                        }
-                    }
-                }
-                max_diff
-            }
-            ConvergenceCriterion::SumSquaredDiff => {
-                let mut sum_sq = T::zero();
-                for constraint in constraints.constraints() {
-                    let current_margins = matrix.margin(constraint.axis);
-                    for (&target, &current) in constraint.targets.iter().zip(&current_margins) {
-                        let diff = target - current;
-                        sum_sq = sum_sq + (diff * diff);
-                    }
-                }
-                sum_sq
-            }
+            ConvergenceCriterion::MaxAbsDiff => self.residual_max_abs_diff(matrix, constraints),
+            ConvergenceCriterion::SumSquaredDiff => self.residual_sum_sq_diff(matrix, constraints),
             ConvergenceCriterion::MaxRelativeChange => {
-                // TODO: Proper implementation requires storing previous iteration's
-                // cell values to compute per-cell relative change
-                todo!("MaxRelativeChange criterion not yet implemented")
+                self.residual_max_rel_change(matrix, scratch, shape)
             }
         }
     }
 
+    fn residual_max_abs_diff<M: IpfMatrix<Scalar = T>>(
+        &self,
+        matrix: &M,
+        constraints: &ValidatedConstraints<T>,
+    ) -> T {
+        let mut max_diff = T::zero();
+        for c in constraints.constraints() {
+            // NOTE: This still allocates via `margin()`. If this is a bottleneck,
+            // the caller can provide a scratch-aware path. For convergence checks
+            // (once per iteration, not once per constraint-per-iteration), the cost
+            // is typically acceptable.
+            let current = matrix.margin(c.axis);
+            for (&target, &cur) in c.targets.iter().zip(&current) {
+                let diff = (target - cur).abs();
+                if diff > max_diff {
+                    max_diff = diff;
+                }
+            }
+        }
+        max_diff
+    }
 
-    /*
-    ```
+    fn residual_sum_sq_diff<M: IpfMatrix<Scalar = T>>(
+        &self,
+        matrix: &M,
+        constraints: &ValidatedConstraints<T>,
+    ) -> T {
+        let mut sum_sq = T::zero();
+        for c in constraints.constraints() {
+            let current = matrix.margin(c.axis);
+            for (&target, &cur) in c.targets.iter().zip(&current) {
+                let diff = target - cur;
+                sum_sq = sum_sq + diff * diff;
+            }
+        }
+        sum_sq
+    }
 
-    **Algorithm (inner loop):**
-    ```
-    for each iteration:
-        for each constraint (axis, targets):
-            current_margins = matrix.margin(axis)
-            for each slice along axis:
-                if current_margin[i] == 0 and target[i] == 0:
-                    skip  // structural zero, fine
-                else if current_margin[i] == 0 and target[i] != 0:
-                    return Err(StructuralZero)
-                else:
-                    factor = target[i] / current_margin[i]
-                    scale all cells in slice `i` along `axis` by `factor`
-        check convergence criterion
-    */
+    /// Max relative change in any cell between the previous and current iteration.
+    fn residual_max_rel_change<M: IpfMatrix<Scalar = T>>(
+        &self,
+        matrix: &M,
+        scratch: &ScratchBuffers<T>,
+        shape: &[usize],
+    ) -> T {
+        let prev = scratch
+            .prev_cells
+            .as_ref()
+            .expect("prev_cells must be allocated for MaxRelativeChange");
+
+        let total: usize = shape.iter().product();
+        let mut index_buf = vec![0usize; shape.len()];
+        let mut max_change = T::zero();
+
+        for flat in 0..total {
+            Self::unflatten(flat, shape, &mut index_buf);
+            let cur = matrix.get(&index_buf);
+            let old = prev[flat];
+
+            // Relative change: |new - old| / max(|old|, epsilon)
+            // Using epsilon avoids division by zero for cells that were zero.
+            let denom = old.abs().max(T::epsilon());
+            let rel = (cur - old).abs() / denom;
+            if rel > max_change {
+                max_change = rel;
+            }
+        }
+        max_change
+    }
+
+    // -----------------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------------
+
+    /// Validate that a constraint's target length matches the matrix shape.
+    fn validate_constraint_shape(
+        constraint: &MarginalConstraint<T>,
+        shape: &[usize],
+    ) -> Result<(), IpfError<T>> {
+        let axis = constraint.axis;
+        // The margin along `axis` has one entry per combination of all *other* dims.
+        let expected_len: usize = shape
+            .iter()
+            .enumerate()
+            .filter(|&(d, _)| d != axis)
+            .map(|(_, &s)| s)
+            .product();
+
+        if constraint.targets.len() != expected_len {
+            return Err(IpfError::ShapeMismatch {
+                axis,
+                expected: expected_len,
+                got: constraint.targets.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Copy all matrix cells into a flat buffer (for MaxRelativeChange).
+    fn snapshot_cells<M: IpfMatrix<Scalar = T>>(matrix: &M, buf: &mut [T], shape: &[usize]) {
+        let mut index = vec![0usize; shape.len()];
+        let total: usize = shape.iter().product();
+        for flat in 0..total {
+            Self::unflatten(flat, shape, &mut index);
+            buf[flat] = matrix.get(&index);
+        }
+    }
+
+    /// Scan for NaN/Inf and return an error if found.
+    fn check_finite<M: IpfMatrix<Scalar = T>>(
+        matrix: &M,
+        shape: &[usize],
+        index_buf: &mut [usize],
+    ) -> Result<(), IpfError<T>> {
+        let total: usize = shape.iter().product();
+        for flat in 0..total {
+            Self::unflatten(flat, shape, index_buf);
+            let val = matrix.get(index_buf);
+            if !val.is_finite() {
+                return Err(IpfError::Diverged {
+                    indices: index_buf.to_vec(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Convert a flat (row-major) index into N-D coordinates.
+    fn unflatten(mut flat: usize, shape: &[usize], out: &mut [usize]) {
+        for d in (0..shape.len()).rev() {
+            out[d] = flat % shape[d];
+            flat /= shape[d];
+        }
+    }
 }
 
 /// Fit a 2D matrix to row and column marginal targets.
@@ -242,7 +460,7 @@ pub fn ipf_2d<T: Float>(
     matrix: &mut DenseMatrix<T>,
     row_targets: &[T],
     col_targets: &[T],
-) -> Result<ConvergenceReport<T>, IpfError> {
+) -> Result<ConvergenceReport<T>, IpfError<T>> {
     todo!()
 }
 
@@ -253,7 +471,7 @@ pub fn ipf_2d_flat<T: Float>(
     ncols: usize,
     row_targets: &[T],
     col_targets: &[T],
-) -> Result<ConvergenceReport<T>, IpfError> {
+) -> Result<ConvergenceReport<T>, IpfError<T>> {
     todo!()
 }
 
@@ -323,37 +541,6 @@ mod tests {
         // Test that it works with f64
         let solver_f64 = IpfSolver::<f64>::new();
         drop(solver_f64);
-    }
-
-    #[test]
-    fn test_margin_and_slice_relationship() {
-        use crate::types::DenseMatrix;
-
-        // Create matrix [[1, 2], [3, 4]]
-        let mut matrix = DenseMatrix::from_shape_vec(
-            vec![2, 2],
-            vec![1.0, 2.0, 3.0, 4.0],
-        ).expect("Failed to create matrix");
-
-        println!("Initial matrix: [[1, 2], [3, 4]]");
-        println!("margin(0) (column sums): {:?}", matrix.margin(0)); // [1+3, 2+4] = [4, 6]
-        println!("margin(1) (row sums): {:?}", matrix.margin(1)); // [1+2, 3+4] = [3, 7]
-
-        // To adjust margin(1) (row sums), we scale rows
-        // To adjust margin(0) (column sums), we scale columns
-        let shape = vec![2, 2];
-        let solver = IpfSolver::<f64>::new();
-
-        // Scale for margin_axis=1 (row sums), slice 0 (first row) by 2.0
-        solver.scale_slice_perpendicular(&mut matrix, 1, 0, 2.0, &shape);
-
-        println!("After scaling perpendicular to axis=1, slice 0 by 2.0:");
-        println!("  Element [0,0]: {}", matrix.get(&[0, 0]));  // Should be 1*2 = 2
-        println!("  Element [0,1]: {}", matrix.get(&[0, 1]));  // Should be 2*2 = 4
-        println!("  Element [1,0]: {}", matrix.get(&[1, 0]));  // Should be 3 (unchanged)
-        println!("  Element [1,1]: {}", matrix.get(&[1, 1]));  // Should be 4 (unchanged)
-        println!("  margin(0): {:?}", matrix.margin(0)); // [2+3, 4+4] = [5, 8]
-        println!("  margin(1): {:?}", matrix.margin(1)); // [2+4, 3+4] = [6, 7]
     }
 
     #[test]
