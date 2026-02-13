@@ -19,7 +19,7 @@ impl<T: Float> Default for ConvergenceConfig<T> {
 
 #[derive(Debug, Clone)]
 pub enum ConvergenceCriterion {
-    /// max |observed_margin - target_margin|
+    /// max |`observed_margin` - `target_margin`|
     MaxAbsDiff,
     /// sum of squared differences
     SumSquaredDiff,

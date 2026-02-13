@@ -10,7 +10,7 @@ pub enum IpfError<T: Float = f64> {
     NegativeTarget { axis: usize, index: usize },
     /// Shape mismach between matrix and constraint.
     ShapeMismatch { axis: usize, expected: usize, got: usize },
-    /// Solver did not converge within max_iterations.
+    /// Solver did not converge within `max_iterations`.
     NotConverged(ConvergenceReport<T>),
     /// A zero row/column in the seed has a nonzero target (structurally infeasible)
     StructuralZero { axis: usize, index: usize },

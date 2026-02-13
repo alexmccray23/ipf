@@ -17,7 +17,7 @@ pub struct ConstraintSet<T: Float> {
 }
 
 impl<T: Float> ConstraintSet<T> {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             constraints: Vec::new(),
         }
@@ -34,13 +34,13 @@ impl<T: Float> ConstraintSet<T> {
         self.constraints.push(MarginalConstraint { axis, targets });
         Ok(self)
     }
-    /// Build ValidatedConstraints with default tolerance (1e-10).
+    /// Build `ValidatedConstraints` with default tolerance (1e-10).
     pub fn build(self) -> Result<ValidatedConstraints<T>, IpfError<T>> {
         let default_tolerance = T::from(1e-10).unwrap();
         self.build_with_tolerance(default_tolerance)
     }
 
-    /// Build ValidatedConstraints with a custom tolerance for grand total validation.
+    /// Build `ValidatedConstraints` with a custom tolerance for grand total validation.
     pub fn build_with_tolerance(self, tolerance: T) -> Result<ValidatedConstraints<T>, IpfError<T>> {
         // Handle empty constraint set
         if self.constraints.is_empty() {
@@ -92,10 +92,10 @@ impl<T: Float> ValidatedConstraints<T> {
     pub fn constraints(&self) -> &[MarginalConstraint<T>] {
         &self.constraints
     }
-    pub fn grand_total(&self) -> T {
+    pub const fn grand_total(&self) -> T {
         self.grand_total
     }
-    pub fn num_axes(&self) -> usize {
+    pub const fn num_axes(&self) -> usize {
         self.constraints.len()
     }
 }

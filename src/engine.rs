@@ -15,7 +15,7 @@ struct ScratchBuffers<T: Float> {
     /// Sized to the largest margin across all constraints.
     margin_buf: Vec<T>,
 
-    /// Scaling factors buffer, same size as margin_buf.
+    /// Scaling factors buffer, same size as `margin_buf`.
     factor_buf: Vec<T>,
 
     /// N-dimensional index scratch space (len == ndim).
@@ -82,6 +82,9 @@ impl<T: Float> ScratchBuffers<T> {
 pub struct IpfSolver<T: Float> {
     config: ConvergenceConfig<T>,
     diagnostics: bool,
+    /// Margins below this threshold are treated as zero in the structural-zero
+    /// check. This prevents denormals from producing extreme scaling factors.
+    min_margin: T,
 }
 
 impl<T: Float> IpfSolver<T> {
@@ -89,16 +92,25 @@ impl<T: Float> IpfSolver<T> {
         Self {
             config: ConvergenceConfig::default(),
             diagnostics: false,
+            min_margin: T::epsilon() * T::from(1e3).unwrap(),
         }
     }
     pub fn with_config(config: ConvergenceConfig<T>) -> Self {
         Self {
             config,
             diagnostics: false,
+            min_margin: T::epsilon() * T::from(1e3).unwrap(),
         }
     }
-    pub fn diagnostics(mut self, enabled: bool) -> Self {
+    pub const fn diagnostics(mut self, enabled: bool) -> Self {
         self.diagnostics = enabled;
+        self
+    }
+    /// Set the minimum margin threshold. Margins with absolute value below
+    /// this are treated as zero in the structural-zero check, preventing
+    /// denormals from producing extreme scaling factors.
+    pub const fn min_margin(mut self, threshold: T) -> Self {
+        self.min_margin = threshold;
         self
     }
 
@@ -132,8 +144,11 @@ impl<T: Float> IpfSolver<T> {
             iterations = iter + 1;
 
             // Snapshot cells *before* this iteration if we need relative change.
-            if let Some(ref mut prev) = scratch.prev_cells {
-                Self::snapshot_cells(matrix, prev, &shape);
+            if scratch.prev_cells.is_some() {
+                // Split borrow: take prev_cells out, snapshot, put back.
+                let mut prev = scratch.prev_cells.take().unwrap();
+                Self::snapshot_cells(matrix, &mut prev, &shape, &mut scratch.index_buf);
+                scratch.prev_cells = Some(prev);
             }
 
             // Apply each marginal constraint in order.
@@ -148,7 +163,7 @@ impl<T: Float> IpfSolver<T> {
             }
 
             // Compute residual and test convergence.
-            let residual = self.compute_residual(matrix, constraints, &scratch, &shape);
+            let residual = self.compute_residual(matrix, constraints, &mut scratch, &shape);
             final_residual = residual;
 
             if let Some(ref mut history) = scratch.residual_history {
@@ -194,15 +209,16 @@ impl<T: Float> IpfSolver<T> {
         matrix.margin_into(axis, &mut scratch.margin_buf[..margin_len]);
 
         // Compute scaling factors in bulk, checking for structural zeros.
+        let min_margin = self.min_margin;
         for i in 0..margin_len {
             let target = constraint.targets[i];
             let current = scratch.margin_buf[i];
 
-            if current == T::zero() {
-                if target != T::zero() {
+            if current.abs() < min_margin {
+                if target.abs() >= min_margin {
                     return Err(IpfError::StructuralZero { axis, index: i });
                 }
-                // Both zero — factor is irrelevant, set to 1 to avoid 0/0.
+                // Both effectively zero — factor is irrelevant, set to 1 to avoid 0/0.
                 scratch.factor_buf[i] = T::one();
             } else {
                 scratch.factor_buf[i] = target / current;
@@ -307,31 +323,32 @@ impl<T: Float> IpfSolver<T> {
         &self,
         matrix: &M,
         constraints: &ValidatedConstraints<T>,
-        scratch: &ScratchBuffers<T>,
+        scratch: &mut ScratchBuffers<T>,
         shape: &[usize],
     ) -> T {
         match self.config.criterion {
-            ConvergenceCriterion::MaxAbsDiff => self.residual_max_abs_diff(matrix, constraints),
-            ConvergenceCriterion::SumSquaredDiff => self.residual_sum_sq_diff(matrix, constraints),
+            ConvergenceCriterion::MaxAbsDiff => {
+                Self::residual_max_abs_diff(matrix, constraints, scratch)
+            }
+            ConvergenceCriterion::SumSquaredDiff => {
+                Self::residual_sum_sq_diff(matrix, constraints, scratch)
+            }
             ConvergenceCriterion::MaxRelativeChange => {
-                self.residual_max_rel_change(matrix, scratch, shape)
+                Self::residual_max_rel_change(matrix, scratch, shape)
             }
         }
     }
 
     fn residual_max_abs_diff<M: IpfMatrix<Scalar = T>>(
-        &self,
         matrix: &M,
         constraints: &ValidatedConstraints<T>,
+        scratch: &mut ScratchBuffers<T>,
     ) -> T {
         let mut max_diff = T::zero();
         for c in constraints.constraints() {
-            // NOTE: This still allocates via `margin()`. If this is a bottleneck,
-            // the caller can provide a scratch-aware path. For convergence checks
-            // (once per iteration, not once per constraint-per-iteration), the cost
-            // is typically acceptable.
-            let current = matrix.margin(c.axis);
-            for (&target, &cur) in c.targets.iter().zip(&current) {
+            let len = c.targets.len();
+            matrix.margin_into(c.axis, &mut scratch.margin_buf[..len]);
+            for (&target, &cur) in c.targets.iter().zip(&scratch.margin_buf[..len]) {
                 let diff = (target - cur).abs();
                 if diff > max_diff {
                     max_diff = diff;
@@ -342,14 +359,15 @@ impl<T: Float> IpfSolver<T> {
     }
 
     fn residual_sum_sq_diff<M: IpfMatrix<Scalar = T>>(
-        &self,
         matrix: &M,
         constraints: &ValidatedConstraints<T>,
+        scratch: &mut ScratchBuffers<T>,
     ) -> T {
         let mut sum_sq = T::zero();
         for c in constraints.constraints() {
-            let current = matrix.margin(c.axis);
-            for (&target, &cur) in c.targets.iter().zip(&current) {
+            let len = c.targets.len();
+            matrix.margin_into(c.axis, &mut scratch.margin_buf[..len]);
+            for (&target, &cur) in c.targets.iter().zip(&scratch.margin_buf[..len]) {
                 let diff = target - cur;
                 sum_sq = sum_sq + diff * diff;
             }
@@ -359,9 +377,8 @@ impl<T: Float> IpfSolver<T> {
 
     /// Max relative change in any cell between the previous and current iteration.
     fn residual_max_rel_change<M: IpfMatrix<Scalar = T>>(
-        &self,
         matrix: &M,
-        scratch: &ScratchBuffers<T>,
+        scratch: &mut ScratchBuffers<T>,
         shape: &[usize],
     ) -> T {
         let prev = scratch
@@ -370,20 +387,28 @@ impl<T: Float> IpfSolver<T> {
             .expect("prev_cells must be allocated for MaxRelativeChange");
 
         let total: usize = shape.iter().product();
-        let mut index_buf = vec![0usize; shape.len()];
         let mut max_change = T::zero();
 
-        for flat in 0..total {
-            Self::unflatten(flat, shape, &mut index_buf);
-            let cur = matrix.get(&index_buf);
-            let old = prev[flat];
+        // Fast path: if we have direct access to flat data, zip directly.
+        if let Some(data) = matrix.flat_data() {
+            for (&cur, &old) in data[..total].iter().zip(&prev[..total]) {
+                let denom = old.abs().max(T::epsilon());
+                let rel = (cur - old).abs() / denom;
+                if rel > max_change {
+                    max_change = rel;
+                }
+            }
+        } else {
+            // Slow path: use index_buf from scratch instead of allocating.
+            for (flat, &old) in prev[..total].iter().enumerate() {
+                Self::unflatten(flat, shape, &mut scratch.index_buf);
+                let cur = matrix.get(&scratch.index_buf);
 
-            // Relative change: |new - old| / max(|old|, epsilon)
-            // Using epsilon avoids division by zero for cells that were zero.
-            let denom = old.abs().max(T::epsilon());
-            let rel = (cur - old).abs() / denom;
-            if rel > max_change {
-                max_change = rel;
+                let denom = old.abs().max(T::epsilon());
+                let rel = (cur - old).abs() / denom;
+                if rel > max_change {
+                    max_change = rel;
+                }
             }
         }
         max_change
@@ -417,13 +442,23 @@ impl<T: Float> IpfSolver<T> {
         Ok(())
     }
 
-    /// Copy all matrix cells into a flat buffer (for MaxRelativeChange).
-    fn snapshot_cells<M: IpfMatrix<Scalar = T>>(matrix: &M, buf: &mut [T], shape: &[usize]) {
-        let mut index = vec![0usize; shape.len()];
+    /// Copy all matrix cells into a flat buffer (for `MaxRelativeChange`).
+    fn snapshot_cells<M: IpfMatrix<Scalar = T>>(
+        matrix: &M,
+        buf: &mut [T],
+        shape: &[usize],
+        index_buf: &mut [usize],
+    ) {
+        // Fast path: direct copy from flat data.
+        if let Some(data) = matrix.flat_data() {
+            buf.copy_from_slice(data);
+            return;
+        }
+        // Slow path: use caller-provided index_buf.
         let total: usize = shape.iter().product();
-        for flat in 0..total {
-            Self::unflatten(flat, shape, &mut index);
-            buf[flat] = matrix.get(&index);
+        for (flat, b) in buf[..total].iter_mut().enumerate() {
+            Self::unflatten(flat, shape, index_buf);
+            *b = matrix.get(index_buf);
         }
     }
 
@@ -433,6 +468,19 @@ impl<T: Float> IpfSolver<T> {
         shape: &[usize],
         index_buf: &mut [usize],
     ) -> Result<(), IpfError<T>> {
+        // Fast path: scan flat data directly.
+        if let Some(data) = matrix.flat_data() {
+            for (flat, &val) in data.iter().enumerate() {
+                if !val.is_finite() {
+                    Self::unflatten(flat, shape, index_buf);
+                    return Err(IpfError::Diverged {
+                        indices: index_buf.to_vec(),
+                    });
+                }
+            }
+            return Ok(());
+        }
+        // Slow path.
         let total: usize = shape.iter().product();
         for flat in 0..total {
             Self::unflatten(flat, shape, index_buf);
@@ -457,20 +505,20 @@ impl<T: Float> IpfSolver<T> {
 
 /// Fit a 2D matrix to row and column marginal targets.
 pub fn ipf_2d<T: Float>(
-    matrix: &mut DenseMatrix<T>,
-    row_targets: &[T],
-    col_targets: &[T],
+    _matrix: &mut DenseMatrix<T>,
+    _row_targets: &[T],
+    _col_targets: &[T],
 ) -> Result<ConvergenceReport<T>, IpfError<T>> {
     todo!()
 }
 
 /// Same, but accepts a flat slice + dimensions and returns the fitted flat Vec.
 pub fn ipf_2d_flat<T: Float>(
-    data: &[T],
-    nrows: usize,
-    ncols: usize,
-    row_targets: &[T],
-    col_targets: &[T],
+    _data: &[T],
+    _nrows: usize,
+    _ncols: usize,
+    _row_targets: &[T],
+    _col_targets: &[T],
 ) -> Result<ConvergenceReport<T>, IpfError<T>> {
     todo!()
 }

@@ -55,6 +55,18 @@ pub trait IpfMatrix: Clone {
             "scale_axis_slice must be implemented when supports_fast_axis_scale returns true"
         );
     }
+
+    /// Optional: return a reference to the flat (row-major) backing data.
+    /// Enables fast paths in the engine for snapshot, finite-check, and
+    /// relative-change residual. Default: `None`.
+    fn flat_data(&self) -> Option<&[Self::Scalar]> {
+        None
+    }
+
+    /// Optional: return a mutable reference to the flat backing data.
+    fn flat_data_mut(&mut self) -> Option<&mut [Self::Scalar]> {
+        None
+    }
 }
 
 pub struct DenseMatrix<T: Float> {
@@ -64,11 +76,14 @@ pub struct DenseMatrix<T: Float> {
 }
 
 impl<T: Float> DenseMatrix<T> {
-    /// Create a new DenseMatrix from data and shape.
+    /// Create a new `DenseMatrix` from data and shape.
     /// Data should be in row-major order.
     pub fn from_shape_vec(shape: Vec<usize>, data: Vec<T>) -> Result<Self, String> {
-        // Validate that data length matches shape
-        let expected_len: usize = shape.iter().product();
+        // Validate that data length matches shape (with overflow check).
+        let expected_len: usize = shape
+            .iter()
+            .try_fold(1usize, |acc, &s| acc.checked_mul(s))
+            .ok_or_else(|| format!("Shape {shape:?} overflows usize"))?;
         if data.len() != expected_len {
             return Err(format!(
                 "Data length {} does not match shape {:?} (expected {})",
@@ -88,9 +103,16 @@ impl<T: Float> DenseMatrix<T> {
         })
     }
 
-    /// Create a new DenseMatrix filled with zeros.
+    /// Create a new `DenseMatrix` filled with zeros.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the total number of elements overflows `usize`.
     pub fn zeros(shape: Vec<usize>) -> Self {
-        let len: usize = shape.iter().product();
+        let len: usize = shape
+            .iter()
+            .try_fold(1usize, |acc, &s| acc.checked_mul(s))
+            .expect("Shape overflows usize");
         let data = vec![T::zero(); len];
         let strides = Self::compute_strides(&shape);
 
@@ -123,6 +145,58 @@ impl<T: Float> DenseMatrix<T> {
             .map(|(&idx, &stride)| idx * stride)
             .sum()
     }
+
+    /// Given `axis` and `margin_idx` (flat index into the margin buffer,
+    /// i.e. shape-with-axis-removed), return the base flat index in `self.data`
+    /// with coordinate 0 along `axis`.
+    fn margin_idx_to_base_offset(&self, axis: usize, margin_idx: usize) -> usize {
+        let ndim = self.shape.len();
+
+        // 2D fast path: no div/mod decomposition needed.
+        if ndim == 2 {
+            return if axis == 0 {
+                // margin over axis 0 → margin shape is [ncols], margin_idx = column
+                margin_idx
+            } else {
+                // margin over axis 1 → margin shape is [nrows], margin_idx = row
+                margin_idx * self.strides[0]
+            };
+        }
+
+        // 1D: margin is a single scalar, base offset is always 0.
+        if ndim == 1 {
+            return 0;
+        }
+
+        // N-D general: unflatten margin_idx using margin strides, then
+        // map back to full coordinates (insert 0 at axis position).
+        let mut margin_strides = Vec::with_capacity(ndim - 1);
+        let mut acc = 1usize;
+        // Build margin strides in reverse (row-major).
+        for d in (0..ndim).rev() {
+            if d == axis {
+                continue;
+            }
+            margin_strides.push(acc);
+            acc *= self.shape[d];
+        }
+        margin_strides.reverse();
+
+        let mut remaining = margin_idx;
+        let mut offset = 0usize;
+        let mut stride_pos = 0;
+        for d in 0..ndim {
+            if d == axis {
+                // coordinate is 0 along the summed axis
+                continue;
+            }
+            let coord = remaining / margin_strides[stride_pos];
+            remaining %= margin_strides[stride_pos];
+            offset += coord * self.strides[d];
+            stride_pos += 1;
+        }
+        offset
+    }
 }
 
 impl<T: Float> Clone for DenseMatrix<T> {
@@ -152,56 +226,88 @@ impl<T: Float> IpfMatrix for DenseMatrix<T> {
         self.data[idx] = value;
     }
 
-    fn margin_into(&self, axis: usize, buf: &mut [Self::Scalar]) {
-        assert!(axis < self.ndim(), "Axis out of bounds");
+    fn supports_fast_axis_scale(&self, _axis: usize) -> bool {
+        true
+    }
 
-        // Compute the shape of the result (all dimensions except axis)
-        let mut result_shape: Vec<usize> = self.shape
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != axis)
-            .map(|(_, &dim)| dim)
-            .collect();
-
-        // Special case: if result_shape is empty (1D array), result has length 1
-        if result_shape.is_empty() {
-            result_shape.push(1);
+    fn scale_axis_slice(&mut self, axis: usize, slice_index: usize, factor: Self::Scalar) {
+        let base = self.margin_idx_to_base_offset(axis, slice_index);
+        let stride = self.strides[axis];
+        let count = self.shape[axis];
+        for k in 0..count {
+            self.data[base + k * stride] = self.data[base + k * stride] * factor;
         }
+    }
 
-        let result_len: usize = result_shape.iter().product();
-        assert_eq!(buf.len(), result_len, "Buffer length mismatch");
+    fn flat_data(&self) -> Option<&[Self::Scalar]> {
+        Some(&self.data)
+    }
 
-        // Initialize buffer to zero
+    fn flat_data_mut(&mut self) -> Option<&mut [Self::Scalar]> {
+        Some(&mut self.data)
+    }
+
+    fn margin_into(&self, axis: usize, buf: &mut [Self::Scalar]) {
+        let ndim = self.shape.len();
+        assert!(axis < ndim, "Axis out of bounds");
+
+        // Initialize buffer to zero.
         for val in buf.iter_mut() {
             *val = T::zero();
         }
 
-        // Compute strides for the result shape
-        let result_strides = Self::compute_strides(&result_shape);
-
-        // Iterate through all elements in the original matrix
-        let total_elements: usize = self.shape.iter().product();
-        for flat_idx in 0..total_elements {
-            // Convert flat index to multi-dimensional indices
-            let mut indices = vec![0; self.ndim()];
-            let mut remainder = flat_idx;
-            for (i, &stride) in self.strides.iter().enumerate() {
-                indices[i] = remainder / stride;
-                remainder %= stride;
+        // 1D special case: sum all elements into buf[0].
+        if ndim == 1 {
+            assert_eq!(buf.len(), 1, "Buffer length mismatch");
+            let mut sum = T::zero();
+            for &v in &self.data {
+                sum = sum + v;
             }
+            buf[0] = sum;
+            return;
+        }
 
-            // Compute the corresponding index in the result array
-            // (skip the axis dimension)
-            let result_idx: usize = indices
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != axis)
-                .zip(&result_strides)
-                .map(|((_, &idx), &stride)| idx * stride)
-                .sum();
+        // 2D fast path: no div/mod, no allocations.
+        if ndim == 2 {
+            let nrows = self.shape[0];
+            let ncols = self.shape[1];
+            if axis == 0 {
+                // Column sums: result length = ncols
+                assert_eq!(buf.len(), ncols, "Buffer length mismatch");
+                for r in 0..nrows {
+                    let row_start = r * ncols;
+                    for (c, b) in buf[..ncols].iter_mut().enumerate() {
+                        *b = *b + self.data[row_start + c];
+                    }
+                }
+            } else {
+                // Row sums: result length = nrows
+                assert_eq!(buf.len(), nrows, "Buffer length mismatch");
+                for (row_buf, chunk) in buf.iter_mut().zip(self.data.chunks(ncols)) {
+                    let mut sum = T::zero();
+                    for &v in chunk {
+                        sum = sum + v;
+                    }
+                    *row_buf = sum;
+                }
+            }
+            return;
+        }
 
-            // Add this element to the result
-            buf[result_idx] = buf[result_idx] + self.data[flat_idx];
+        // N-D general: iterate over margin indices, compute base offset via
+        // margin_idx_to_base_offset, sum along axis stride. No per-element
+        // allocations.
+        let margin_len = buf.len();
+        let axis_len = self.shape[axis];
+        let axis_stride = self.strides[axis];
+
+        for (mi, b) in buf[..margin_len].iter_mut().enumerate() {
+            let base = self.margin_idx_to_base_offset(axis, mi);
+            let mut sum = T::zero();
+            for k in 0..axis_len {
+                sum = sum + self.data[base + k * axis_stride];
+            }
+            *b = sum;
         }
     }
 }
