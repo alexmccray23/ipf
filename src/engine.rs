@@ -56,7 +56,7 @@ impl<T: Float> IpfSolver<T> {
 
             // Apply each constraint
             for constraint in constraints.constraints() {
-                self.apply_constraint(matrix, constraint, &shape, &strides)?;
+                self.apply_constraint(matrix, constraint, &shape)?;
             }
 
             // Check convergence
@@ -99,8 +99,11 @@ impl<T: Float> IpfSolver<T> {
         matrix: &mut M,
         constraint: &crate::marginals::MarginalConstraint<T>,
         shape: &[usize],
-        strides: &[usize],
     ) -> Result<(), IpfError> {
+        // PERF: margin() allocates a new Vec on each call. For a 1000-iteration
+        // solve with 2 constraints, that's 2000 allocations. Future optimization:
+        // add margin_into(&self, axis, buf: &mut [T]) to the trait, or specialize
+        // 2D to compute margins inline without the trait call.
         let current_margins = matrix.margin(constraint.axis);
 
         // For each position in the margin, scale the corresponding slice
@@ -120,63 +123,46 @@ impl<T: Float> IpfSolver<T> {
             // Compute scaling factor
             let factor = target / current;
 
-            // Scale the slice perpendicular to constraint.axis
-            self.scale_slice_perpendicular(matrix, constraint.axis, i, factor, shape, strides);
+            // Scale the slice for this margin position
+            self.scale_slice_perpendicular(matrix, constraint.axis, i, factor, shape);
         }
 
         Ok(())
     }
 
-    /// Scale all cells in a slice perpendicular to the margin axis.
+    /// Scale all cells in a slice for the given margin axis.
     ///
-    /// For margin(axis), we need to scale slices perpendicular to that axis:
-    /// - For 2D: margin(0) gives column sums, so scale columns (indices[1] == slice_index)
-    ///           margin(1) gives row sums, so scale rows (indices[0] == slice_index)
+    /// margin(axis) sums along that axis, producing one value per position
+    /// in the other dimensions. To adjust those values, we fix the non-summed
+    /// dimensions and sweep through the summed axis.
+    ///
+    /// For 2D: margin(0) sums over rows → fix column, sweep rows
+    ///         margin(1) sums over columns → fix row, sweep columns
     fn scale_slice_perpendicular<M: IpfMatrix<Scalar = T>>(
         &self,
         matrix: &mut M,
-        margin_axis: usize,
+        axis: usize,
         slice_index: usize,
         factor: T,
         shape: &[usize],
-        _strides: &[usize],
     ) {
         let ndim = shape.len();
-
-        // For 2D, we scale perpendicular to margin_axis
-        // TODO: Generalize to N-D
         assert_eq!(ndim, 2, "Currently only 2D matrices are supported");
-
-        // The axis we actually scale along (perpendicular to margin_axis)
-        let scale_axis = 1 - margin_axis;
-
-        // Calculate how many elements in this slice
-        let slice_size: usize = shape.iter()
-            .enumerate()
-            .filter(|&(i, _)| i != scale_axis)
-            .map(|(_, &s)| s)
-            .product();
 
         // Pre-allocate indices vector (one allocation, reused)
         let mut indices = vec![0; ndim];
-        indices[scale_axis] = slice_index;
 
-        // Iterate only over elements in this slice
-        for _ in 0..slice_size {
+        // Fix the non-summed axis, iterate over the summed axis
+        // For 2D: margin(0) sums over dim 0 → fix dim 1 = slice_index, sweep dim 0
+        //         margin(1) sums over dim 1 → fix dim 0 = slice_index, sweep dim 1
+        let fixed_axis = 1 - axis;  // the dimension we pin
+        indices[fixed_axis] = slice_index;
+
+        // Sweep through the summed axis
+        for j in 0..shape[axis] {
+            indices[axis] = j;
             let val = matrix.get(&indices);
             matrix.set(&indices, val * factor);
-
-            // Increment the non-scale_axis indices (odometer style)
-            for dim in (0..ndim).rev() {
-                if dim == scale_axis {
-                    continue;
-                }
-                indices[dim] += 1;
-                if indices[dim] < shape[dim] {
-                    break;
-                }
-                indices[dim] = 0;
-            }
         }
     }
 
@@ -230,23 +216,6 @@ impl<T: Float> IpfSolver<T> {
         }
     }
 
-    fn compute_residual_max_abs_diff<M: IpfMatrix<Scalar = T>>(
-        &self,
-        matrix: &M,
-        constraints: &ValidatedConstraints<T>,
-    ) -> T {
-        let mut max_diff = T::zero();
-        for constraint in constraints.constraints() {
-            let current_margins = matrix.margin(constraint.axis);
-            for (&target, &current) in constraint.targets.iter().zip(&current_margins) {
-                let diff = (target - current).abs();
-                if diff > max_diff {
-                    max_diff = diff;
-                }
-            }
-        }
-        max_diff
-    }
 
     /*
     ```
@@ -373,11 +342,10 @@ mod tests {
         // To adjust margin(1) (row sums), we scale rows
         // To adjust margin(0) (column sums), we scale columns
         let shape = vec![2, 2];
-        let strides = IpfSolver::<f64>::compute_strides(&shape);
         let solver = IpfSolver::<f64>::new();
 
-        // Scale perpendicular to margin_axis=1 (scale row 0) by 2.0
-        solver.scale_slice_perpendicular(&mut matrix, 1, 0, 2.0, &shape, &strides);
+        // Scale for margin_axis=1 (row sums), slice 0 (first row) by 2.0
+        solver.scale_slice_perpendicular(&mut matrix, 1, 0, 2.0, &shape);
 
         println!("After scaling perpendicular to axis=1, slice 0 by 2.0:");
         println!("  Element [0,0]: {}", matrix.get(&[0, 0]));  // Should be 1*2 = 2
