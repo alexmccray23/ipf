@@ -123,6 +123,38 @@ impl<T: Float> DenseMatrix<T> {
         }
     }
 
+    /// Create a `DenseMatrix` by calling `f` with N-D coordinates for each cell.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the total number of elements overflows `usize`.
+    pub fn from_fn(shape: Vec<usize>, mut f: impl FnMut(&[usize]) -> T) -> Self {
+        let len: usize = shape
+            .iter()
+            .try_fold(1usize, |acc, &s| acc.checked_mul(s))
+            .expect("Shape overflows usize");
+        let mut coords = vec![0usize; shape.len()];
+        let mut data = Vec::with_capacity(len);
+        for flat in 0..len {
+            Self::unflatten(flat, &shape, &mut coords);
+            data.push(f(&coords));
+        }
+        let strides = Self::compute_strides(&shape);
+        Self {
+            data,
+            shape,
+            strides,
+        }
+    }
+
+    /// Convert a flat (row-major) index into N-D coordinates.
+    fn unflatten(mut flat: usize, shape: &[usize], out: &mut [usize]) {
+        for d in (0..shape.len()).rev() {
+            out[d] = flat % shape[d];
+            flat /= shape[d];
+        }
+    }
+
     /// Compute row-major strides from shape.
     fn compute_strides(shape: &[usize]) -> Vec<usize> {
         let mut strides = vec![1; shape.len()];
@@ -435,5 +467,45 @@ mod tests {
         // Sum along axis 0 (only axis)
         let margin = matrix.margin(0);
         assert_eq!(margin, vec![15.0]); // Sum of all elements
+    }
+
+    #[test]
+    fn test_from_fn_2d() {
+        // f(i,j) = 10*i + j → [[0,1,2],[10,11,12]]
+        let m = DenseMatrix::<f64>::from_fn(vec![2, 3], |idx| {
+            (10 * idx[0] + idx[1]) as f64
+        });
+        assert_eq!(m.shape(), &[2, 3]);
+        assert_eq!(m.get(&[0, 0]), 0.0);
+        assert_eq!(m.get(&[0, 2]), 2.0);
+        assert_eq!(m.get(&[1, 0]), 10.0);
+        assert_eq!(m.get(&[1, 2]), 12.0);
+    }
+
+    #[test]
+    fn test_from_fn_3d() {
+        let m = DenseMatrix::<f64>::from_fn(vec![2, 3, 4], |idx| {
+            (100 * idx[0] + 10 * idx[1] + idx[2]) as f64
+        });
+        assert_eq!(m.shape(), &[2, 3, 4]);
+        assert_eq!(m.get(&[0, 0, 0]), 0.0);
+        assert_eq!(m.get(&[1, 2, 3]), 123.0);
+    }
+
+    #[test]
+    fn test_from_fn_1d() {
+        let m = DenseMatrix::<f64>::from_fn(vec![5], |idx| idx[0] as f64);
+        assert_eq!(m.shape(), &[5]);
+        assert_eq!(m.get(&[3]), 3.0);
+    }
+
+    #[test]
+    fn test_from_fn_matches_from_shape_vec() {
+        let data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let a = DenseMatrix::from_shape_vec(vec![2, 3], data.clone()).unwrap();
+        let b = DenseMatrix::<f64>::from_fn(vec![2, 3], |idx| {
+            data[idx[0] * 3 + idx[1]]
+        });
+        assert_eq!(a.flat_data().unwrap(), b.flat_data().unwrap());
     }
 }

@@ -16,4 +16,6 @@ pub enum IpfError<T: Float = f64> {
     StructuralZero { axis: usize, index: usize },
     /// Numerical divergence detected (NaN or Inf in cells)
     Diverged { indices: Vec<usize> },
+    /// Matrices have different shapes (e.g. in `cell_weights`).
+    MatrixShapeMismatch { expected: Vec<usize>, got: Vec<usize> },
 }
