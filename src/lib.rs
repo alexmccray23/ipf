@@ -4,6 +4,8 @@ mod error;
 mod marginals;
 mod types;
 mod utils;
+#[cfg(feature = "ndarray")]
+mod ndarray_impl;
 
 pub use convergence::{ConvergenceConfig, ConvergenceCriterion, ConvergenceReport};
 pub use engine::{ipf_2d, ipf_2d_flat, IpfSolver};
