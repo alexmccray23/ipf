@@ -7,9 +7,11 @@ edition = "2024"
 default = []
 serde = ["dep:serde"]
 diagnostics = []
+rayon = ["dep:rayon"]
 
 [dependencies]
 num-traits = "0.2.19"
+rayon = { version = "1.10", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]

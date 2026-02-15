@@ -2,8 +2,8 @@
 /// Allows users to bring ndarray, nalgebra, or flat Vec-backed storage.
 use num_traits::{Float, Zero};
 
-pub trait IpfMatrix: Clone {
-    type Scalar: Float;
+pub trait IpfMatrix: Clone + Send + Sync {
+    type Scalar: Float + Send + Sync;
 
     fn shape(&self) -> &[usize];
     fn get(&self, indices: &[usize]) -> Self::Scalar;
@@ -232,7 +232,7 @@ impl<T: Float> Clone for DenseMatrix<T> {
     }
 }
 
-impl<T: Float> IpfMatrix for DenseMatrix<T> {
+impl<T: Float + Send + Sync> IpfMatrix for DenseMatrix<T> {
     type Scalar = T;
 
     fn shape(&self) -> &[usize] {

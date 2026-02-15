@@ -10,7 +10,7 @@ use crate::types::{DenseMatrix, IpfMatrix};
 // ---------------------------------------------------------------------------
 
 /// All mutable working memory for the solver, allocated once in `fit()`.
-struct ScratchBuffers<T: Float> {
+struct ScratchBuffers<T: Float + Send + Sync> {
     /// Reusable buffer for margin computation (avoids Vec alloc per call).
     /// Sized to the largest margin across all constraints.
     margin_buf: Vec<T>,
@@ -30,7 +30,7 @@ struct ScratchBuffers<T: Float> {
     residual_history: Option<Vec<T>>,
 }
 
-impl<T: Float> ScratchBuffers<T> {
+impl<T: Float + Send + Sync> ScratchBuffers<T> {
     fn new(
         shape: &[usize],
         constraints: &ValidatedConstraints<T>,
@@ -84,7 +84,7 @@ impl<T: Float> ScratchBuffers<T> {
 // Solver
 // ---------------------------------------------------------------------------
 
-pub struct IpfSolver<T: Float> {
+pub struct IpfSolver<T: Float + Send + Sync> {
     config: ConvergenceConfig<T>,
     #[cfg(feature = "diagnostics")]
     diagnostics: bool,
@@ -93,7 +93,7 @@ pub struct IpfSolver<T: Float> {
     min_margin: T,
 }
 
-impl<T: Float> IpfSolver<T> {
+impl<T: Float + Send + Sync> IpfSolver<T> {
     pub fn new() -> Self {
         Self {
             config: ConvergenceConfig::default(),
@@ -253,9 +253,22 @@ impl<T: Float> IpfSolver<T> {
             }
         }
 
-        // Apply factors. Try the fast path first: if the matrix supports
-        // contiguous slice scaling along this axis, use that (autovectorizes).
-        // Otherwise fall back to the generic N-D element-wise path.
+        // Apply factors. Try parallel path first (rayon), then fast slice path,
+        // then generic N-D element-wise path.
+        #[cfg(feature = "rayon")]
+        {
+            if let Some(data) = matrix.flat_data_mut() {
+                Self::apply_factors_parallel(
+                    data,
+                    axis,
+                    &scratch.factor_buf[..margin_len],
+                    shape,
+                );
+                return Ok(());
+            }
+            // fall through to sequential paths
+        }
+
         if matrix.supports_fast_axis_scale(axis) {
             for i in 0..margin_len {
                 let factor = scratch.factor_buf[i];
@@ -335,6 +348,43 @@ impl<T: Float> IpfSolver<T> {
             let val = matrix.get(index_buf);
             matrix.set(index_buf, val * factor);
         }
+    }
+
+    /// Parallel factor application on flat data using rayon.
+    /// For each element, computes the margin index from the flat index
+    /// (O(ndim) per element) and applies the corresponding factor.
+    #[cfg(feature = "rayon")]
+    fn apply_factors_parallel(data: &mut [T], axis: usize, factors: &[T], shape: &[usize]) {
+        use rayon::prelude::*;
+
+        let ndim = shape.len();
+        let margin_shape: Vec<usize> = shape
+            .iter()
+            .enumerate()
+            .filter(|&(d, _)| d != axis)
+            .map(|(_, &s)| s)
+            .collect();
+        let margin_strides = Self::compute_strides(&margin_shape);
+
+        data.par_iter_mut().enumerate().for_each(|(flat, val)| {
+            // Decompose flat index into N-D coordinates, then compute margin index.
+            let mut remaining = flat;
+            let mut margin_idx = 0usize;
+            let mut stride_pos = margin_strides.len();
+            for d in (0..ndim).rev() {
+                let coord = remaining % shape[d];
+                remaining /= shape[d];
+                if d != axis {
+                    stride_pos -= 1;
+                    margin_idx += coord * margin_strides[stride_pos];
+                }
+            }
+
+            let factor = factors[margin_idx];
+            if factor != T::one() {
+                *val = *val * factor;
+            }
+        });
     }
 
     /// Compute row-major strides from shape.
@@ -536,7 +586,7 @@ impl<T: Float> IpfSolver<T> {
 ///
 /// Row targets correspond to axis 1 (row sums), column targets to axis 0
 /// (column sums). The matrix is modified in-place.
-pub fn ipf_2d<T: Float>(
+pub fn ipf_2d<T: Float + Send + Sync>(
     matrix: &mut DenseMatrix<T>,
     row_targets: &[T],
     col_targets: &[T],
@@ -549,7 +599,7 @@ pub fn ipf_2d<T: Float>(
 }
 
 /// Same, but accepts a flat slice + dimensions and returns the fitted flat Vec.
-pub fn ipf_2d_flat<T: Float>(
+pub fn ipf_2d_flat<T: Float + Send + Sync>(
     data: &[T],
     nrows: usize,
     ncols: usize,

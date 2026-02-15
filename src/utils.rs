@@ -13,7 +13,7 @@ use crate::types::{DenseMatrix, IpfMatrix};
 /// - Both zero → weight 0.0 (structural zero, no records to weight)
 /// - Original > 0, fitted 0 → weight 0.0 (scale to nothing)
 /// - Original 0, fitted > 0 → `IpfError::StructuralZero` (IPF invariant violation)
-pub fn cell_weights<T: Float>(
+pub fn cell_weights<T: Float + Send + Sync>(
     original: &DenseMatrix<T>,
     fitted: &DenseMatrix<T>,
 ) -> Result<DenseMatrix<T>, IpfError<T>> {
