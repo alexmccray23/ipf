@@ -26,6 +26,7 @@ struct ScratchBuffers<T: Float> {
     prev_cells: Option<Vec<T>>,
 
     /// Per-iteration residuals, only allocated when diagnostics are on.
+    #[cfg(feature = "diagnostics")]
     residual_history: Option<Vec<T>>,
 }
 
@@ -65,11 +66,15 @@ impl<T: Float> ScratchBuffers<T> {
             _ => None,
         };
 
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = diagnostics;
+
         Self {
             margin_buf: vec![T::zero(); margin_len],
             factor_buf: vec![T::zero(); margin_len],
             index_buf: vec![0usize; shape.len()],
             prev_cells,
+            #[cfg(feature = "diagnostics")]
             residual_history: if diagnostics { Some(Vec::new()) } else { None },
         }
     }
@@ -81,6 +86,7 @@ impl<T: Float> ScratchBuffers<T> {
 
 pub struct IpfSolver<T: Float> {
     config: ConvergenceConfig<T>,
+    #[cfg(feature = "diagnostics")]
     diagnostics: bool,
     /// Margins below this threshold are treated as zero in the structural-zero
     /// check. This prevents denormals from producing extreme scaling factors.
@@ -91,6 +97,7 @@ impl<T: Float> IpfSolver<T> {
     pub fn new() -> Self {
         Self {
             config: ConvergenceConfig::default(),
+            #[cfg(feature = "diagnostics")]
             diagnostics: false,
             min_margin: T::epsilon() * T::from(1e3).unwrap(),
         }
@@ -98,12 +105,18 @@ impl<T: Float> IpfSolver<T> {
     pub fn with_config(config: ConvergenceConfig<T>) -> Self {
         Self {
             config,
+            #[cfg(feature = "diagnostics")]
             diagnostics: false,
             min_margin: T::epsilon() * T::from(1e3).unwrap(),
         }
     }
+    #[cfg(feature = "diagnostics")]
     pub const fn diagnostics(mut self, enabled: bool) -> Self {
         self.diagnostics = enabled;
+        self
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    pub const fn diagnostics(self, _enabled: bool) -> Self {
         self
     }
     /// Set the minimum margin threshold. Margins with absolute value below
@@ -129,11 +142,17 @@ impl<T: Float> IpfSolver<T> {
             Self::validate_constraint_shape(c, &shape)?;
         }
 
+        let diagnostics_enabled = {
+            #[cfg(feature = "diagnostics")]
+            { self.diagnostics }
+            #[cfg(not(feature = "diagnostics"))]
+            { false }
+        };
         let mut scratch = ScratchBuffers::new(
             &shape,
             constraints,
             &self.config.criterion,
-            self.diagnostics,
+            diagnostics_enabled,
         );
 
         let mut iterations = 0usize;
@@ -158,6 +177,7 @@ impl<T: Float> IpfSolver<T> {
 
             // Early divergence detection: scan for NaN/Inf after each full pass.
             // Gated behind diagnostics to avoid the scan cost in production.
+            #[cfg(feature = "diagnostics")]
             if self.diagnostics {
                 Self::check_finite(matrix, &shape, &mut scratch.index_buf)?;
             }
@@ -166,6 +186,7 @@ impl<T: Float> IpfSolver<T> {
             let residual = self.compute_residual(matrix, constraints, &mut scratch, &shape);
             final_residual = residual;
 
+            #[cfg(feature = "diagnostics")]
             if let Some(ref mut history) = scratch.residual_history {
                 history.push(residual);
             }
@@ -176,12 +197,19 @@ impl<T: Float> IpfSolver<T> {
             }
         }
 
+        let residual_history = {
+            #[cfg(feature = "diagnostics")]
+            { scratch.residual_history }
+            #[cfg(not(feature = "diagnostics"))]
+            { None }
+        };
+
         if !converged {
             let report = ConvergenceReport {
                 converged: false,
                 iterations,
                 final_residual,
-                residual_history: scratch.residual_history,
+                residual_history,
             };
             return Err(IpfError::NotConverged(report));
         }
@@ -190,7 +218,7 @@ impl<T: Float> IpfSolver<T> {
             converged,
             iterations,
             final_residual,
-            residual_history: scratch.residual_history,
+            residual_history,
         })
     }
 
@@ -463,6 +491,7 @@ impl<T: Float> IpfSolver<T> {
     }
 
     /// Scan for NaN/Inf and return an error if found.
+    #[cfg(feature = "diagnostics")]
     fn check_finite<M: IpfMatrix<Scalar = T>>(
         matrix: &M,
         shape: &[usize],
