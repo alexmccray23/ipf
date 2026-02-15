@@ -8,7 +8,7 @@ pub enum IpfError<T: Float = f64> {
     InconsistentMarginals { axis_a: usize, axis_b: usize, diff: f64 },
     /// A target marginal contains a negative value.
     NegativeTarget { axis: usize, index: usize },
-    /// Shape mismach between matrix and constraint.
+    /// Shape mismatch between matrix and constraint.
     ShapeMismatch { axis: usize, expected: usize, got: usize },
     /// Solver did not converge within `max_iterations`.
     NotConverged(ConvergenceReport<T>),

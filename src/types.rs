@@ -1,5 +1,5 @@
 /// Trait for any rectangular data that IPF can operate on.
-/// Alows users to bring ndarray, nalgebra, or flat Vec-backed storage.
+/// Allows users to bring ndarray, nalgebra, or flat Vec-backed storage.
 use num_traits::{Float, Zero};
 
 pub trait IpfMatrix: Clone {

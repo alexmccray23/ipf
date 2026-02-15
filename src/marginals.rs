@@ -2,7 +2,7 @@ use num_traits::Float;
 
 use crate::error::IpfError;
 
-/// A single marginal constaint: "The sums along `axis` must equal `targets`."
+/// A single marginal constraint: "The sums along `axis` must equal `targets`."
 #[derive(Clone)]
 pub struct MarginalConstraint<T: Float> {
     pub axis: usize,
@@ -79,16 +79,16 @@ impl<T: Float> ConstraintSet<T> {
     }
 }
 
-/// Validated and immutable - grand totals are consiste,
+/// Validated and immutable - grand totals are consistent,
 /// no negative targets, shapes are known.
 /// Only constructable via `ConstraintSet::build()`.
 pub struct ValidatedConstraints<T: Float> {
     constraints: Vec<MarginalConstraint<T>>,
-    grand_total: T, // cahced since we already computed it during validation
+    grand_total: T, // cached since we already computed it during validation
 }
 
 impl<T: Float> ValidatedConstraints<T> {
-    // No public constructor - only ConsraintSet::build() can produce this.
+    // No public constructor - only ConstraintSet::build() can produce this.
     pub fn constraints(&self) -> &[MarginalConstraint<T>] {
         &self.constraints
     }
