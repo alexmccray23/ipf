@@ -69,6 +69,11 @@ pub trait IpfMatrix: Clone {
     }
 }
 
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "T: serde::Serialize + serde::de::DeserializeOwned")
+)]
 pub struct DenseMatrix<T: Float> {
     data: Vec<T>,
     shape: Vec<usize>,

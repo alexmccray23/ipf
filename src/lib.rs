@@ -1,6 +1,6 @@
 mod convergence;
-pub mod engine;
-pub mod error;
+mod engine;
+mod error;
 mod marginals;
 mod types;
 mod utils;
@@ -33,5 +33,67 @@ mod root_import_tests {
             fn _marginal_constraint(_: MarginalConstraint<f64>) {}
             fn _validated_constraints(_: ValidatedConstraints<f64>) {}
         }
+    }
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod serde_tests {
+    use super::*;
+
+    #[test]
+    fn test_dense_matrix_round_trip() {
+        let m = DenseMatrix::from_shape_vec(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let json = serde_json::to_string(&m).unwrap();
+        let m2: DenseMatrix<f64> = serde_json::from_str(&json).unwrap();
+        assert_eq!(m.flat_data().unwrap(), m2.flat_data().unwrap());
+        assert_eq!(m.shape(), m2.shape());
+    }
+
+    #[test]
+    fn test_convergence_config_round_trip() {
+        let config = ConvergenceConfig::<f64> {
+            max_iterations: 500,
+            tolerance: 1e-8,
+            criterion: ConvergenceCriterion::SumSquaredDiff,
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let config2: ConvergenceConfig<f64> = serde_json::from_str(&json).unwrap();
+        assert_eq!(config2.max_iterations, 500);
+        assert!((config2.tolerance - 1e-8).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_convergence_report_round_trip() {
+        let report = ConvergenceReport::<f64> {
+            converged: true,
+            iterations: 42,
+            final_residual: 1e-12,
+            residual_history: Some(vec![1.0, 0.5, 0.1]),
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let report2: ConvergenceReport<f64> = serde_json::from_str(&json).unwrap();
+        assert!(report2.converged);
+        assert_eq!(report2.iterations, 42);
+        assert_eq!(report2.residual_history.unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_ipf_error_round_trip() {
+        let err: IpfError<f64> = IpfError::StructuralZero { axis: 0, index: 3 };
+        let json = serde_json::to_string(&err).unwrap();
+        let err2: IpfError<f64> = serde_json::from_str(&json).unwrap();
+        assert!(matches!(err2, IpfError::StructuralZero { axis: 0, index: 3 }));
+    }
+
+    #[test]
+    fn test_validated_constraints_serialize_only() {
+        let vc = ConstraintSet::new()
+            .add(0, vec![10.0, 20.0]).unwrap()
+            .add(1, vec![15.0, 15.0]).unwrap()
+            .build().unwrap();
+        let json = serde_json::to_string(&vc).unwrap();
+        // Should serialize successfully
+        assert!(json.contains("grand_total"));
+        // ValidatedConstraints intentionally does not implement Deserialize
     }
 }

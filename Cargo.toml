@@ -3,8 +3,14 @@ name = "ipf"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
 num-traits = "0.2.19"
+serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]
 proptest = "1.10.0"
+serde_json = "1"

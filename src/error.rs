@@ -3,6 +3,11 @@ use num_traits::Float;
 use crate::convergence::ConvergenceReport;
 
 #[derive(Debug)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "T: serde::Serialize + serde::de::DeserializeOwned")
+)]
 pub enum IpfError<T: Float = f64> {
     /// Marginal grand totals are inconsistent across axes.
     InconsistentMarginals { axis_a: usize, axis_b: usize, diff: f64 },

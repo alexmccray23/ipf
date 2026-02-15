@@ -4,6 +4,14 @@ use crate::error::IpfError;
 
 /// A single marginal constraint: "The sums along `axis` must equal `targets`."
 #[derive(Clone)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound(
+        serialize = "T: serde::Serialize",
+        deserialize = "T: serde::de::DeserializeOwned"
+    ))
+)]
 pub struct MarginalConstraint<T: Float> {
     pub axis: usize,
     pub targets: Vec<T>,
@@ -82,6 +90,11 @@ impl<T: Float> ConstraintSet<T> {
 /// Validated and immutable - grand totals are consistent,
 /// no negative targets, shapes are known.
 /// Only constructable via `ConstraintSet::build()`.
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(bound = "T: serde::Serialize")
+)]
 pub struct ValidatedConstraints<T: Float> {
     constraints: Vec<MarginalConstraint<T>>,
     grand_total: T, // cached since we already computed it during validation
