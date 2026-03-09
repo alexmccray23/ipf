@@ -204,16 +204,6 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             { None }
         };
 
-        if !converged {
-            let report = ConvergenceReport {
-                converged: false,
-                iterations,
-                final_residual,
-                residual_history,
-            };
-            return Err(IpfError::NotConverged(report));
-        }
-
         Ok(ConvergenceReport {
             converged,
             iterations,
