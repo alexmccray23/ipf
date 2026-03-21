@@ -113,6 +113,7 @@ impl<T: Float> DenseMatrix<T> {
     /// # Panics
     ///
     /// Panics if the total number of elements overflows `usize`.
+    #[must_use] 
     pub fn zeros(shape: Vec<usize>) -> Self {
         let len: usize = shape
             .iter()

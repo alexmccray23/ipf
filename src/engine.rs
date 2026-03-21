@@ -2,7 +2,7 @@ use num_traits::Float;
 
 use crate::convergence::{ConvergenceConfig, ConvergenceCriterion, ConvergenceReport};
 use crate::error::IpfError;
-use crate::marginals::{ConstraintSet, MarginalConstraint, ValidatedConstraints};
+use crate::marginals::{ConstraintKind, ConstraintSet, MarginalConstraint, ValidatedConstraints};
 use crate::types::{DenseMatrix, IpfMatrix};
 
 // ---------------------------------------------------------------------------
@@ -40,13 +40,14 @@ impl<T: Float + Send + Sync> ScratchBuffers<T> {
         let max_margin_len = constraints
             .constraints()
             .iter()
-            .map(|c| {
-                shape
+            .map(|c| match c.kind {
+                ConstraintKind::Complementary => shape
                     .iter()
                     .enumerate()
                     .filter(|&(d, _)| d != c.axis)
                     .map(|(_, &s)| s)
-                    .product::<usize>()
+                    .product::<usize>(),
+                ConstraintKind::OneDimensional => shape[c.axis],
             })
             .max()
             .unwrap_or(0);
@@ -93,7 +94,14 @@ pub struct IpfSolver<T: Float + Send + Sync> {
     min_margin: T,
 }
 
+impl<T: Float + Send + Sync> Default for IpfSolver<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Float + Send + Sync> IpfSolver<T> {
+    #[must_use] 
     pub fn new() -> Self {
         Self {
             config: ConvergenceConfig::default(),
@@ -135,7 +143,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         constraints: &ValidatedConstraints<T>,
     ) -> Result<ConvergenceReport<T>, IpfError<T>> {
         let shape = matrix.shape().to_vec();
-        let _ndim = shape.len();
+        let strides = Self::compute_strides(&shape);
 
         // Validate constraint shapes against matrix up front.
         for c in constraints.constraints() {
@@ -172,7 +180,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
 
             // Apply each marginal constraint in order.
             for constraint in constraints.constraints() {
-                self.apply_constraint(matrix, constraint, &shape, &mut scratch)?;
+                self.apply_constraint(matrix, constraint, &shape, &strides, &mut scratch)?;
             }
 
             // Early divergence detection: scan for NaN/Inf after each full pass.
@@ -183,7 +191,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             }
 
             // Compute residual and test convergence.
-            let residual = self.compute_residual(matrix, constraints, &mut scratch, &shape);
+            let residual = self.compute_residual(matrix, constraints, &mut scratch, &shape, &strides);
             final_residual = residual;
 
             #[cfg(feature = "diagnostics")]
@@ -218,15 +226,39 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         matrix: &mut M,
         constraint: &MarginalConstraint<T>,
         shape: &[usize],
+        strides: &[usize],
         scratch: &mut ScratchBuffers<T>,
     ) -> Result<(), IpfError<T>> {
         let axis = constraint.axis;
         let margin_len = constraint.targets.len();
 
-        // Compute current margins into pre-allocated buffer (zero-alloc).
-        matrix.margin_into(axis, &mut scratch.margin_buf[..margin_len]);
+        // Step 1: Compute current margins into pre-allocated buffer.
+        match constraint.kind {
+            ConstraintKind::Complementary => {
+                matrix.margin_into(axis, &mut scratch.margin_buf[..margin_len]);
+            }
+            ConstraintKind::OneDimensional => {
+                if let Some(data) = matrix.flat_data() {
+                    Self::compute_1d_marginal_flat(
+                        data,
+                        shape,
+                        strides,
+                        axis,
+                        &mut scratch.margin_buf[..margin_len],
+                    );
+                } else {
+                    Self::compute_1d_marginal_generic(
+                        matrix,
+                        shape,
+                        axis,
+                        &mut scratch.margin_buf[..margin_len],
+                        &mut scratch.index_buf,
+                    );
+                }
+            }
+        }
 
-        // Compute scaling factors in bulk, checking for structural zeros.
+        // Step 2: Compute scaling factors in bulk, checking for structural zeros.
         let min_margin = self.min_margin;
         for i in 0..margin_len {
             let target = constraint.targets[i];
@@ -243,38 +275,59 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             }
         }
 
-        // Apply factors. Try parallel path first (rayon), then fast slice path,
-        // then generic N-D element-wise path.
-        #[cfg(feature = "rayon")]
-        {
-            if let Some(data) = matrix.flat_data_mut() {
-                Self::apply_factors_parallel(
-                    data,
-                    axis,
-                    &scratch.factor_buf[..margin_len],
-                    shape,
-                );
-                return Ok(());
-            }
-            // fall through to sequential paths
-        }
-
-        if matrix.supports_fast_axis_scale(axis) {
-            for i in 0..margin_len {
-                let factor = scratch.factor_buf[i];
-                if factor == T::one() {
-                    continue; // skip no-ops (structural zeros, already-matched slices)
+        // Step 3: Apply factors.
+        match constraint.kind {
+            ConstraintKind::Complementary => {
+                #[cfg(feature = "rayon")]
+                {
+                    if let Some(data) = matrix.flat_data_mut() {
+                        Self::apply_factors_parallel(
+                            data,
+                            axis,
+                            &scratch.factor_buf[..margin_len],
+                            shape,
+                        );
+                        return Ok(());
+                    }
                 }
-                matrix.scale_axis_slice(axis, i, factor);
+
+                if matrix.supports_fast_axis_scale(axis) {
+                    for i in 0..margin_len {
+                        let factor = scratch.factor_buf[i];
+                        if factor == T::one() {
+                            continue;
+                        }
+                        matrix.scale_axis_slice(axis, i, factor);
+                    }
+                } else {
+                    self.apply_factors_generic(
+                        matrix,
+                        axis,
+                        &scratch.factor_buf[..margin_len],
+                        shape,
+                        &mut scratch.index_buf,
+                    );
+                }
             }
-        } else {
-            self.apply_factors_generic(
-                matrix,
-                axis,
-                &scratch.factor_buf[..margin_len],
-                shape,
-                &mut scratch.index_buf,
-            );
+            ConstraintKind::OneDimensional => {
+                if let Some(data) = matrix.flat_data_mut() {
+                    Self::scale_1d_flat(
+                        data,
+                        shape,
+                        strides,
+                        axis,
+                        &scratch.factor_buf[..margin_len],
+                    );
+                } else {
+                    Self::apply_1d_factors_generic(
+                        matrix,
+                        shape,
+                        axis,
+                        &scratch.factor_buf[..margin_len],
+                        &mut scratch.index_buf,
+                    );
+                }
+            }
         }
 
         Ok(())
@@ -377,6 +430,111 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         });
     }
 
+    // -----------------------------------------------------------------------
+    // 1-D marginal helpers (OneDimensional constraint kind)
+    // -----------------------------------------------------------------------
+
+    /// Compute 1-D marginal on flat data using chunked-stride iteration.
+    ///
+    /// For each level of `axis`, sums all cells belonging to that level.
+    /// Exploits row-major layout: elements for each level form contiguous runs
+    /// of length `strides[axis]`, repeating every `strides[axis] * shape[axis]`
+    /// elements. This avoids per-element division/modulo.
+    fn compute_1d_marginal_flat(
+        data: &[T],
+        shape: &[usize],
+        strides: &[usize],
+        axis: usize,
+        buf: &mut [T],
+    ) {
+        let levels = shape[axis];
+        let stride = strides[axis];
+        let block_size = stride * levels;
+
+        for b in buf.iter_mut() {
+            *b = T::zero();
+        }
+        for block in data.chunks(block_size) {
+            for l in 0..levels {
+                let start = l * stride;
+                let end = start + stride;
+                let mut sum = T::zero();
+                for &v in &block[start..end] {
+                    sum = sum + v;
+                }
+                buf[l] = buf[l] + sum;
+            }
+        }
+    }
+
+    /// Generic 1-D marginal via `get` — works for any `IpfMatrix`.
+    fn compute_1d_marginal_generic<M: IpfMatrix<Scalar = T>>(
+        matrix: &M,
+        shape: &[usize],
+        axis: usize,
+        buf: &mut [T],
+        index_buf: &mut [usize],
+    ) {
+        for b in buf.iter_mut() {
+            *b = T::zero();
+        }
+        let total: usize = shape.iter().product();
+        for flat in 0..total {
+            Self::unflatten(flat, shape, index_buf);
+            let level = index_buf[axis];
+            buf[level] = buf[level] + matrix.get(index_buf);
+        }
+    }
+
+    /// Scale all cells along `axis` by per-level factors on flat data.
+    ///
+    /// Uses the same chunked-stride iteration as `compute_1d_marginal_flat`.
+    fn scale_1d_flat(
+        data: &mut [T],
+        shape: &[usize],
+        strides: &[usize],
+        axis: usize,
+        factors: &[T],
+    ) {
+        let levels = shape[axis];
+        let stride = strides[axis];
+        let block_size = stride * levels;
+
+        for block in data.chunks_mut(block_size) {
+            for l in 0..levels {
+                let factor = factors[l];
+                if factor == T::one() {
+                    continue;
+                }
+                let start = l * stride;
+                let end = start + stride;
+                for val in &mut block[start..end] {
+                    *val = *val * factor;
+                }
+            }
+        }
+    }
+
+    /// Generic 1-D factor application via `get`/`set`.
+    fn apply_1d_factors_generic<M: IpfMatrix<Scalar = T>>(
+        matrix: &mut M,
+        shape: &[usize],
+        axis: usize,
+        factors: &[T],
+        index_buf: &mut [usize],
+    ) {
+        let total: usize = shape.iter().product();
+        for flat in 0..total {
+            Self::unflatten(flat, shape, index_buf);
+            let level = index_buf[axis];
+            let factor = factors[level];
+            if factor != T::one() {
+                let val = matrix.get(index_buf);
+                matrix.set(index_buf, val * factor);
+            }
+        }
+    }
+
     /// Compute row-major strides from shape.
     fn compute_strides(shape: &[usize]) -> Vec<usize> {
         let mut strides = vec![1; shape.len()];
@@ -393,16 +551,52 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         constraints: &ValidatedConstraints<T>,
         scratch: &mut ScratchBuffers<T>,
         shape: &[usize],
+        strides: &[usize],
     ) -> T {
         match self.config.criterion {
             ConvergenceCriterion::MaxAbsDiff => {
-                Self::residual_max_abs_diff(matrix, constraints, scratch)
+                Self::residual_max_abs_diff(matrix, constraints, scratch, shape, strides)
             }
             ConvergenceCriterion::SumSquaredDiff => {
-                Self::residual_sum_sq_diff(matrix, constraints, scratch)
+                Self::residual_sum_sq_diff(matrix, constraints, scratch, shape, strides)
             }
             ConvergenceCriterion::MaxRelativeChange => {
                 Self::residual_max_rel_change(matrix, scratch, shape)
+            }
+        }
+    }
+
+    /// Compute the current margin for a constraint into `buf`, dispatching on kind.
+    fn compute_constraint_margin<M: IpfMatrix<Scalar = T>>(
+        matrix: &M,
+        constraint: &MarginalConstraint<T>,
+        shape: &[usize],
+        strides: &[usize],
+        margin_buf: &mut [T],
+        index_buf: &mut [usize],
+    ) {
+        match constraint.kind {
+            ConstraintKind::Complementary => {
+                matrix.margin_into(constraint.axis, margin_buf);
+            }
+            ConstraintKind::OneDimensional => {
+                if let Some(data) = matrix.flat_data() {
+                    Self::compute_1d_marginal_flat(
+                        data,
+                        shape,
+                        strides,
+                        constraint.axis,
+                        margin_buf,
+                    );
+                } else {
+                    Self::compute_1d_marginal_generic(
+                        matrix,
+                        shape,
+                        constraint.axis,
+                        margin_buf,
+                        index_buf,
+                    );
+                }
             }
         }
     }
@@ -411,11 +605,20 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         matrix: &M,
         constraints: &ValidatedConstraints<T>,
         scratch: &mut ScratchBuffers<T>,
+        shape: &[usize],
+        strides: &[usize],
     ) -> T {
         let mut max_diff = T::zero();
         for c in constraints.constraints() {
             let len = c.targets.len();
-            matrix.margin_into(c.axis, &mut scratch.margin_buf[..len]);
+            Self::compute_constraint_margin(
+                matrix,
+                c,
+                shape,
+                strides,
+                &mut scratch.margin_buf[..len],
+                &mut scratch.index_buf,
+            );
             for (&target, &cur) in c.targets.iter().zip(&scratch.margin_buf[..len]) {
                 let diff = (target - cur).abs();
                 if diff > max_diff {
@@ -430,11 +633,20 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         matrix: &M,
         constraints: &ValidatedConstraints<T>,
         scratch: &mut ScratchBuffers<T>,
+        shape: &[usize],
+        strides: &[usize],
     ) -> T {
         let mut sum_sq = T::zero();
         for c in constraints.constraints() {
             let len = c.targets.len();
-            matrix.margin_into(c.axis, &mut scratch.margin_buf[..len]);
+            Self::compute_constraint_margin(
+                matrix,
+                c,
+                shape,
+                strides,
+                &mut scratch.margin_buf[..len],
+                &mut scratch.index_buf,
+            );
             for (&target, &cur) in c.targets.iter().zip(&scratch.margin_buf[..len]) {
                 let diff = target - cur;
                 sum_sq = sum_sq + diff * diff;
@@ -492,13 +704,15 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         shape: &[usize],
     ) -> Result<(), IpfError<T>> {
         let axis = constraint.axis;
-        // The margin along `axis` has one entry per combination of all *other* dims.
-        let expected_len: usize = shape
-            .iter()
-            .enumerate()
-            .filter(|&(d, _)| d != axis)
-            .map(|(_, &s)| s)
-            .product();
+        let expected_len: usize = match constraint.kind {
+            ConstraintKind::Complementary => shape
+                .iter()
+                .enumerate()
+                .filter(|&(d, _)| d != axis)
+                .map(|(_, &s)| s)
+                .product(),
+            ConstraintKind::OneDimensional => shape[axis],
+        };
 
         if constraint.targets.len() != expected_len {
             return Err(IpfError::ShapeMismatch {
@@ -777,6 +991,115 @@ mod tests {
             }
             _ => panic!("Expected StructuralZero error"),
         }
+    }
+
+    #[test]
+    fn test_fit_1d_constraints_2d_matrix() {
+        // 2x2 uniform seed, fit with 1-D marginals
+        let mut matrix = DenseMatrix::from_shape_vec(
+            vec![2, 2],
+            vec![1.0, 1.0, 1.0, 1.0],
+        ).unwrap();
+
+        // 1-D constraints: axis 0 targets [3, 3], axis 1 targets [3, 3]
+        let constraints = ConstraintSet::new()
+            .add_1d(0, vec![3.0, 3.0]).unwrap()
+            .add_1d(1, vec![3.0, 3.0]).unwrap()
+            .build().unwrap();
+
+        let solver = IpfSolver::new();
+        let report = solver.fit(&mut matrix, &constraints).unwrap();
+        assert!(report.converged);
+
+        // All cells should be 1.5 (6/4)
+        for &v in matrix.flat_data().unwrap() {
+            assert!((v - 1.5).abs() < 1e-6, "cell = {v}, expected 1.5");
+        }
+    }
+
+    #[test]
+    fn test_fit_1d_constraints_3d_matrix() {
+        // 2x2x2 uniform seed
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2, 2], vec![1.0; 8]).unwrap();
+
+        let constraints = ConstraintSet::new()
+            .add_1d(0, vec![4.0, 4.0]).unwrap()
+            .add_1d(1, vec![4.0, 4.0]).unwrap()
+            .add_1d(2, vec![4.0, 4.0]).unwrap()
+            .build().unwrap();
+
+        let solver = IpfSolver::new();
+        let report = solver.fit(&mut matrix, &constraints).unwrap();
+        assert!(report.converged);
+
+        for &v in matrix.flat_data().unwrap() {
+            assert!((v - 1.0).abs() < 1e-6, "cell = {v}, expected 1.0");
+        }
+    }
+
+    #[test]
+    fn test_fit_1d_constraints_asymmetric() {
+        // 3x2 matrix: [[1,2],[3,4],[5,6]]
+        let mut matrix = DenseMatrix::from_shape_vec(
+            vec![3, 2],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        ).unwrap();
+
+        // 1-D targets: axis 0 (row variable) = [7, 7, 7], axis 1 (col variable) = [10.5, 10.5]
+        let constraints = ConstraintSet::new()
+            .add_1d(0, vec![7.0, 7.0, 7.0]).unwrap()
+            .add_1d(1, vec![10.5, 10.5]).unwrap()
+            .build().unwrap();
+
+        let solver = IpfSolver::new();
+        let report = solver.fit(&mut matrix, &constraints).unwrap();
+        assert!(report.converged);
+
+        // Check 1-D marginals: sum over axis 1 for each level of axis 0
+        let data = matrix.flat_data().unwrap();
+        let row_sums: Vec<f64> = data.chunks(2).map(|c| c.iter().sum()).collect();
+        for (i, &s) in row_sums.iter().enumerate() {
+            assert!((s - 7.0).abs() < 1e-6, "row {i} sum = {s}, expected 7.0");
+        }
+
+        // sum over axis 0 for each level of axis 1
+        let col_sums: Vec<f64> = (0..2).map(|c| data.iter().skip(c).step_by(2).sum()).collect();
+        for (j, &s) in col_sums.iter().enumerate() {
+            assert!((s - 10.5).abs() < 1e-6, "col {j} sum = {s}, expected 10.5");
+        }
+    }
+
+    #[test]
+    fn test_fit_1d_shape_validation() {
+        let mut matrix = DenseMatrix::from_shape_vec(vec![3, 2], vec![1.0; 6]).unwrap();
+
+        // Wrong length for 1-D: axis 0 has 3 levels but we give 2 targets
+        let constraints = ConstraintSet::new()
+            .add_1d(0, vec![5.0, 5.0]).unwrap()
+            .build().unwrap();
+
+        let solver = IpfSolver::new();
+        let result = solver.fit(&mut matrix, &constraints);
+        assert!(matches!(result, Err(IpfError::ShapeMismatch { axis: 0, expected: 3, got: 2 })));
+    }
+
+    #[test]
+    fn test_fit_1d_single_variable() {
+        // 1-D: single variable with 3 levels
+        let mut matrix = DenseMatrix::from_shape_vec(vec![3], vec![2.0, 2.0, 1.0]).unwrap();
+
+        let constraints = ConstraintSet::new()
+            .add_1d(0, vec![4.0, 2.0, 4.0]).unwrap()
+            .build().unwrap();
+
+        let solver = IpfSolver::new();
+        let report = solver.fit(&mut matrix, &constraints).unwrap();
+        assert!(report.converged);
+
+        let data = matrix.flat_data().unwrap();
+        assert!((data[0] - 4.0).abs() < 1e-6);
+        assert!((data[1] - 2.0).abs() < 1e-6);
+        assert!((data[2] - 4.0).abs() < 1e-6);
     }
 }
 

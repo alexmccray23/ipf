@@ -2,6 +2,20 @@ use num_traits::Float;
 
 use crate::error::IpfError;
 
+/// How a constraint's targets relate to the matrix dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ConstraintKind {
+    /// Complementary marginal: one target per cell in the sub-array formed by
+    /// removing `axis` from the shape.
+    /// `targets.len()` == product of all dimensions except `axis`.
+    Complementary,
+    /// 1-D marginal: one target per level of `axis`, summing over all other
+    /// dimensions. This is the classical survey-raking (Deming–Stephan) form.
+    /// `targets.len()` == `shape[axis]`.
+    OneDimensional,
+}
+
 /// A single marginal constraint: "The sums along `axis` must equal `targets`."
 #[derive(Clone)]
 #[cfg_attr(
@@ -15,6 +29,7 @@ use crate::error::IpfError;
 pub struct MarginalConstraint<T: Float> {
     pub axis: usize,
     pub targets: Vec<T>,
+    pub kind: ConstraintKind,
 }
 
 /// Builder for assembling a complete constraint set.
@@ -24,7 +39,14 @@ pub struct ConstraintSet<T: Float> {
     constraints: Vec<MarginalConstraint<T>>,
 }
 
+impl<T: Float> Default for ConstraintSet<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Float> ConstraintSet<T> {
+    #[must_use] 
     pub const fn new() -> Self {
         Self {
             constraints: Vec::new(),
@@ -39,7 +61,31 @@ impl<T: Float> ConstraintSet<T> {
         }
 
         // Add the constraint
-        self.constraints.push(MarginalConstraint { axis, targets });
+        self.constraints.push(MarginalConstraint {
+            axis,
+            targets,
+            kind: ConstraintKind::Complementary,
+        });
+        Ok(self)
+    }
+
+    /// Add a 1-D marginal constraint: "The sum over all other dimensions for
+    /// each level of `axis` must equal `targets`."
+    ///
+    /// Unlike [`add`](Self::add), the target vector has one entry per level of
+    /// `axis` (i.e. `targets.len() == shape[axis]`), not one entry per cell in
+    /// the complementary sub-array.
+    pub fn add_1d(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError<T>> {
+        for (index, &target) in targets.iter().enumerate() {
+            if target < T::zero() {
+                return Err(IpfError::NegativeTarget { axis, index });
+            }
+        }
+        self.constraints.push(MarginalConstraint {
+            axis,
+            targets,
+            kind: ConstraintKind::OneDimensional,
+        });
         Ok(self)
     }
     /// Build `ValidatedConstraints` with default tolerance (1e-10).

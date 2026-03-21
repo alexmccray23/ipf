@@ -10,7 +10,7 @@ mod ndarray_impl;
 pub use convergence::{ConvergenceConfig, ConvergenceCriterion, ConvergenceReport};
 pub use engine::{ipf_2d, ipf_2d_flat, IpfSolver};
 pub use error::IpfError;
-pub use marginals::{ConstraintSet, MarginalConstraint, ValidatedConstraints};
+pub use marginals::{ConstraintKind, ConstraintSet, MarginalConstraint, ValidatedConstraints};
 pub use types::{DenseMatrix, IpfMatrix};
 pub use utils::cell_weights;
 
