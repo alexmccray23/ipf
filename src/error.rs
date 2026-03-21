@@ -8,6 +8,7 @@ use crate::convergence::ConvergenceReport;
     derive(serde::Serialize, serde::Deserialize),
     serde(bound = "T: serde::Serialize + serde::de::DeserializeOwned")
 )]
+/// Errors that can occur during constraint validation or IPF solving.
 pub enum IpfError<T: Float = f64> {
     /// Marginal grand totals are inconsistent across axes.
     InconsistentMarginals { axis_a: usize, axis_b: usize, diff: f64 },

@@ -63,7 +63,7 @@ For N-dimensional problems or fine-grained control over convergence:
 
 ```rust
 use ipf::{
-    DenseMatrix, IpfSolver, ConstraintSet,
+    DenseMatrix, IpfSolver, ConstraintSet, ConstraintKind,
     ConvergenceConfig, ConvergenceCriterion,
 };
 
@@ -71,16 +71,28 @@ let mut matrix = DenseMatrix::from_fn(vec![4, 3, 2], |idx| {
     (idx[0] + idx[1] + idx[2]) as f64 + 1.0
 });
 
+// Complementary constraints (one target per cell in the complementary sub-array)
 let constraints = ConstraintSet::new()
     .add(0, axis_0_targets)?
     .add(1, axis_1_targets)?
     .add(2, axis_2_targets)?
     .build()?;
+```
+
+For 1-D (survey-raking) constraints where each target vector has one entry per
+level of the axis (i.e. `targets.len() == shape[axis]`), use `add_1d`:
+
+```rust
+// 1-D constraints (classical raking: one target per level of each axis)
+let constraints = ConstraintSet::new()
+    .add_1d(0, age_targets)?    // shape[0] targets
+    .add_1d(1, region_targets)? // shape[1] targets
+    .build()?;
 
 let config = ConvergenceConfig {
     max_iterations: 500,
     tolerance: 1e-8,
-    criterion: ConvergenceCriterion::MaxAbsoluteChange,
+    criterion: ConvergenceCriterion::MaxAbsDiff,
 };
 
 let report = IpfSolver::with_config(config).fit(&mut matrix, &constraints)?;
@@ -111,9 +123,9 @@ Margins follow NumPy semantics -- "sum along axis" collapses that axis:
 
 ## Convergence criteria
 
-- `MaxAbsoluteChange` -- largest absolute cell change between iterations.
-- `MeanAbsoluteChange` -- mean absolute cell change.
-- `MaxRelativeChange` -- largest relative cell change (requires snapshotting).
+- `MaxAbsDiff` -- largest absolute difference between observed and target margins.
+- `SumSquaredDiff` -- sum of squared differences between observed and target margins.
+- `MaxRelativeChange` -- largest relative cell change between iterations (requires snapshotting).
 
 ## Numerical details
 

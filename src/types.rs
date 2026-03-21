@@ -1,7 +1,10 @@
-/// Trait for any rectangular data that IPF can operate on.
-/// Allows users to bring ndarray, nalgebra, or flat Vec-backed storage.
 use num_traits::{Float, Zero};
 
+/// Trait for any rectangular data that IPF can operate on.
+///
+/// Implement this for custom matrix types (e.g. `ndarray`, `nalgebra`) to use
+/// them with [`IpfSolver::fit`](crate::IpfSolver::fit). A built-in
+/// [`DenseMatrix`] implementation is provided for row-major flat `Vec` storage.
 pub trait IpfMatrix: Clone + Send + Sync {
     type Scalar: Float + Send + Sync;
 
@@ -74,6 +77,10 @@ pub trait IpfMatrix: Clone + Send + Sync {
     derive(serde::Serialize, serde::Deserialize),
     serde(bound = "T: serde::Serialize + serde::de::DeserializeOwned")
 )]
+/// Row-major dense matrix backed by a flat `Vec<T>` with precomputed strides.
+///
+/// Supports arbitrary dimensionality (1-D, 2-D, N-D) and provides optimized
+/// fast paths for 2-D margin computation and axis scaling.
 pub struct DenseMatrix<T: Float> {
     data: Vec<T>,
     shape: Vec<usize>,

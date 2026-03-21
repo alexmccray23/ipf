@@ -85,6 +85,11 @@ impl<T: Float + Send + Sync> ScratchBuffers<T> {
 // Solver
 // ---------------------------------------------------------------------------
 
+/// Iterative Proportional Fitting solver.
+///
+/// Adjusts a seed matrix in-place so that its marginal sums match a set of
+/// target constraints. Configure convergence criteria, tolerances, and
+/// diagnostics via builder methods before calling [`fit`](Self::fit).
 pub struct IpfSolver<T: Float + Send + Sync> {
     config: ConvergenceConfig<T>,
     #[cfg(feature = "diagnostics")]
@@ -101,7 +106,9 @@ impl<T: Float + Send + Sync> Default for IpfSolver<T> {
 }
 
 impl<T: Float + Send + Sync> IpfSolver<T> {
-    #[must_use] 
+    /// Create a solver with default convergence settings (max 1000 iterations,
+    /// tolerance 1e-10, `MaxAbsDiff` criterion).
+    #[must_use]
     pub fn new() -> Self {
         Self {
             config: ConvergenceConfig::default(),
@@ -110,6 +117,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             min_margin: T::epsilon() * T::from(1e3).unwrap(),
         }
     }
+    /// Create a solver with a custom [`ConvergenceConfig`].
     pub fn with_config(config: ConvergenceConfig<T>) -> Self {
         Self {
             config,
@@ -118,11 +126,14 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             min_margin: T::epsilon() * T::from(1e3).unwrap(),
         }
     }
+    /// Enable or disable runtime diagnostics (NaN/Inf scanning, residual history).
+    /// Requires the `diagnostics` feature flag; this is a no-op otherwise.
     #[cfg(feature = "diagnostics")]
     pub const fn diagnostics(mut self, enabled: bool) -> Self {
         self.diagnostics = enabled;
         self
     }
+    /// No-op stub when the `diagnostics` feature is not enabled.
     #[cfg(not(feature = "diagnostics"))]
     pub const fn diagnostics(self, _enabled: bool) -> Self {
         self
@@ -152,9 +163,13 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
 
         let diagnostics_enabled = {
             #[cfg(feature = "diagnostics")]
-            { self.diagnostics }
+            {
+                self.diagnostics
+            }
             #[cfg(not(feature = "diagnostics"))]
-            { false }
+            {
+                false
+            }
         };
         let mut scratch = ScratchBuffers::new(
             &shape,
@@ -191,7 +206,8 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             }
 
             // Compute residual and test convergence.
-            let residual = self.compute_residual(matrix, constraints, &mut scratch, &shape, &strides);
+            let residual =
+                self.compute_residual(matrix, constraints, &mut scratch, &shape, &strides);
             final_residual = residual;
 
             #[cfg(feature = "diagnostics")]
@@ -207,9 +223,13 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
 
         let residual_history = {
             #[cfg(feature = "diagnostics")]
-            { scratch.residual_history }
+            {
+                scratch.residual_history
+            }
             #[cfg(not(feature = "diagnostics"))]
-            { None }
+            {
+                None
+            }
         };
 
         Ok(ConvergenceReport {
@@ -810,11 +830,13 @@ pub fn ipf_2d_flat<T: Float + Send + Sync>(
     row_targets: &[T],
     col_targets: &[T],
 ) -> Result<(Vec<T>, ConvergenceReport<T>), IpfError<T>> {
-    let mut matrix = DenseMatrix::from_shape_vec(vec![nrows, ncols], data.to_vec())
-        .map_err(|_| IpfError::ShapeMismatch {
-            axis: 0,
-            expected: nrows * ncols,
-            got: data.len(),
+    let mut matrix =
+        DenseMatrix::from_shape_vec(vec![nrows, ncols], data.to_vec()).map_err(|_| {
+            IpfError::ShapeMismatch {
+                axis: 0,
+                expected: nrows * ncols,
+                got: data.len(),
+            }
         })?;
     let report = ipf_2d(&mut matrix, row_targets, col_targets)?;
     let fitted = matrix.flat_data().unwrap().to_vec();
@@ -897,10 +919,8 @@ mod tests {
         // Create a simple 2x2 matrix with uniform values
         // [[1, 1],
         //  [1, 1]]
-        let mut matrix = DenseMatrix::from_shape_vec(
-            vec![2, 2],
-            vec![1.0, 1.0, 1.0, 1.0],
-        ).expect("Failed to create matrix");
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2], vec![1.0, 1.0, 1.0, 1.0])
+            .expect("Failed to create matrix");
 
         // Let me verify what margin(0) and margin(1) return
         println!("Initial matrix margins:");
@@ -911,12 +931,17 @@ mod tests {
         // Set col targets: [12, 18] (total = 30)
         // Note: axis 0 -> column sums, axis 1 -> row sums
         let constraints = ConstraintSet::new()
-            .add(0, vec![10.0, 20.0]).expect("Failed to add constraint for axis 0 (column sums)")
-            .add(1, vec![12.0, 18.0]).expect("Failed to add constraint for axis 1 (row sums)")
-            .build().expect("Failed to build constraints");
+            .add(0, vec![10.0, 20.0])
+            .expect("Failed to add constraint for axis 0 (column sums)")
+            .add(1, vec![12.0, 18.0])
+            .expect("Failed to add constraint for axis 1 (row sums)")
+            .build()
+            .expect("Failed to build constraints");
 
         let solver = IpfSolver::new();
-        let report = solver.fit(&mut matrix, &constraints).expect("Failed to fit");
+        let report = solver
+            .fit(&mut matrix, &constraints)
+            .expect("Failed to fit");
 
         // Check that it converged
         assert!(report.converged);
@@ -939,18 +964,19 @@ mod tests {
         // Create a matrix with a structural zero
         // [[0, 1],
         //  [1, 1]]
-        let mut matrix = DenseMatrix::from_shape_vec(
-            vec![2, 2],
-            vec![0.0, 1.0, 1.0, 1.0],
-        ).expect("Failed to create matrix");
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2], vec![0.0, 1.0, 1.0, 1.0])
+            .expect("Failed to create matrix");
 
         // Set row targets where the first row has nonzero target
         // but the first column sum is 0 + 1 = 1
         // This should work fine
         let constraints = ConstraintSet::new()
-            .add(0, vec![5.0, 10.0]).expect("Failed to add row constraint")
-            .add(1, vec![5.0, 10.0]).expect("Failed to add col constraint")
-            .build().expect("Failed to build constraints");
+            .add(0, vec![5.0, 10.0])
+            .expect("Failed to add row constraint")
+            .add(1, vec![5.0, 10.0])
+            .expect("Failed to add col constraint")
+            .build()
+            .expect("Failed to build constraints");
 
         let solver = IpfSolver::new();
         let result = solver.fit(&mut matrix, &constraints);
@@ -961,23 +987,24 @@ mod tests {
 
     #[test]
     fn test_fit_infeasible_structural_zero() {
+        use crate::error::IpfError;
         use crate::marginals::ConstraintSet;
         use crate::types::DenseMatrix;
-        use crate::error::IpfError;
 
         // Create a matrix with an entire zero row
         // [[0, 0],
         //  [1, 1]]
-        let mut matrix = DenseMatrix::from_shape_vec(
-            vec![2, 2],
-            vec![0.0, 0.0, 1.0, 1.0],
-        ).expect("Failed to create matrix");
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2], vec![0.0, 0.0, 1.0, 1.0])
+            .expect("Failed to create matrix");
 
         // Set row targets where the zero row has nonzero target
         let constraints = ConstraintSet::new()
-            .add(0, vec![5.0, 10.0]).expect("Failed to add row constraint")
-            .add(1, vec![7.5, 7.5]).expect("Failed to add col constraint")
-            .build().expect("Failed to build constraints");
+            .add(0, vec![5.0, 10.0])
+            .expect("Failed to add row constraint")
+            .add(1, vec![7.5, 7.5])
+            .expect("Failed to add col constraint")
+            .build()
+            .expect("Failed to build constraints");
 
         let solver = IpfSolver::new();
         let result = solver.fit(&mut matrix, &constraints);
@@ -996,16 +1023,16 @@ mod tests {
     #[test]
     fn test_fit_1d_constraints_2d_matrix() {
         // 2x2 uniform seed, fit with 1-D marginals
-        let mut matrix = DenseMatrix::from_shape_vec(
-            vec![2, 2],
-            vec![1.0, 1.0, 1.0, 1.0],
-        ).unwrap();
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2], vec![1.0, 1.0, 1.0, 1.0]).unwrap();
 
         // 1-D constraints: axis 0 targets [3, 3], axis 1 targets [3, 3]
         let constraints = ConstraintSet::new()
-            .add_1d(0, vec![3.0, 3.0]).unwrap()
-            .add_1d(1, vec![3.0, 3.0]).unwrap()
-            .build().unwrap();
+            .add_1d(0, vec![3.0, 3.0])
+            .unwrap()
+            .add_1d(1, vec![3.0, 3.0])
+            .unwrap()
+            .build()
+            .unwrap();
 
         let solver = IpfSolver::new();
         let report = solver.fit(&mut matrix, &constraints).unwrap();
@@ -1023,10 +1050,14 @@ mod tests {
         let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2, 2], vec![1.0; 8]).unwrap();
 
         let constraints = ConstraintSet::new()
-            .add_1d(0, vec![4.0, 4.0]).unwrap()
-            .add_1d(1, vec![4.0, 4.0]).unwrap()
-            .add_1d(2, vec![4.0, 4.0]).unwrap()
-            .build().unwrap();
+            .add_1d(0, vec![4.0, 4.0])
+            .unwrap()
+            .add_1d(1, vec![4.0, 4.0])
+            .unwrap()
+            .add_1d(2, vec![4.0, 4.0])
+            .unwrap()
+            .build()
+            .unwrap();
 
         let solver = IpfSolver::new();
         let report = solver.fit(&mut matrix, &constraints).unwrap();
@@ -1040,16 +1071,17 @@ mod tests {
     #[test]
     fn test_fit_1d_constraints_asymmetric() {
         // 3x2 matrix: [[1,2],[3,4],[5,6]]
-        let mut matrix = DenseMatrix::from_shape_vec(
-            vec![3, 2],
-            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-        ).unwrap();
+        let mut matrix =
+            DenseMatrix::from_shape_vec(vec![3, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
 
         // 1-D targets: axis 0 (row variable) = [7, 7, 7], axis 1 (col variable) = [10.5, 10.5]
         let constraints = ConstraintSet::new()
-            .add_1d(0, vec![7.0, 7.0, 7.0]).unwrap()
-            .add_1d(1, vec![10.5, 10.5]).unwrap()
-            .build().unwrap();
+            .add_1d(0, vec![7.0, 7.0, 7.0])
+            .unwrap()
+            .add_1d(1, vec![10.5, 10.5])
+            .unwrap()
+            .build()
+            .unwrap();
 
         let solver = IpfSolver::new();
         let report = solver.fit(&mut matrix, &constraints).unwrap();
@@ -1063,7 +1095,9 @@ mod tests {
         }
 
         // sum over axis 0 for each level of axis 1
-        let col_sums: Vec<f64> = (0..2).map(|c| data.iter().skip(c).step_by(2).sum()).collect();
+        let col_sums: Vec<f64> = (0..2)
+            .map(|c| data.iter().skip(c).step_by(2).sum())
+            .collect();
         for (j, &s) in col_sums.iter().enumerate() {
             assert!((s - 10.5).abs() < 1e-6, "col {j} sum = {s}, expected 10.5");
         }
@@ -1075,12 +1109,21 @@ mod tests {
 
         // Wrong length for 1-D: axis 0 has 3 levels but we give 2 targets
         let constraints = ConstraintSet::new()
-            .add_1d(0, vec![5.0, 5.0]).unwrap()
-            .build().unwrap();
+            .add_1d(0, vec![5.0, 5.0])
+            .unwrap()
+            .build()
+            .unwrap();
 
         let solver = IpfSolver::new();
         let result = solver.fit(&mut matrix, &constraints);
-        assert!(matches!(result, Err(IpfError::ShapeMismatch { axis: 0, expected: 3, got: 2 })));
+        assert!(matches!(
+            result,
+            Err(IpfError::ShapeMismatch {
+                axis: 0,
+                expected: 3,
+                got: 2
+            })
+        ));
     }
 
     #[test]
@@ -1089,8 +1132,10 @@ mod tests {
         let mut matrix = DenseMatrix::from_shape_vec(vec![3], vec![2.0, 2.0, 1.0]).unwrap();
 
         let constraints = ConstraintSet::new()
-            .add_1d(0, vec![4.0, 2.0, 4.0]).unwrap()
-            .build().unwrap();
+            .add_1d(0, vec![4.0, 2.0, 4.0])
+            .unwrap()
+            .build()
+            .unwrap();
 
         let solver = IpfSolver::new();
         let report = solver.fit(&mut matrix, &constraints).unwrap();
@@ -1116,30 +1161,33 @@ mod proptests {
     }
 
     // Generate consistent row and column targets for a given matrix size
-    fn consistent_targets(nrows: usize, ncols: usize) -> impl Strategy<Value = (Vec<f64>, Vec<f64>)> {
+    fn consistent_targets(
+        nrows: usize,
+        ncols: usize,
+    ) -> impl Strategy<Value = (Vec<f64>, Vec<f64>)> {
         // Generate row targets
-        proptest::collection::vec(positive_value(), nrows)
-            .prop_flat_map(move |row_targets| {
-                let grand_total: f64 = row_targets.iter().sum();
-                // Generate column targets that sum to the same grand total
-                // by generating n-1 values and computing the last one
-                proptest::collection::vec(positive_value(), ncols - 1)
-                    .prop_map(move |mut col_targets| {
-                        let partial_sum: f64 = col_targets.iter().sum();
-                        let last_col = grand_total - partial_sum;
-                        // Ensure the last value is positive
-                        if last_col > 0.0 {
-                            col_targets.push(last_col);
-                            (row_targets.clone(), col_targets)
-                        } else {
-                            // Fallback: scale to make it work
-                            let scale = grand_total / (partial_sum + 1.0);
-                            col_targets.iter_mut().for_each(|x| *x *= scale);
-                            col_targets.push(grand_total - col_targets.iter().sum::<f64>());
-                            (row_targets.clone(), col_targets)
-                        }
-                    })
-            })
+        proptest::collection::vec(positive_value(), nrows).prop_flat_map(move |row_targets| {
+            let grand_total: f64 = row_targets.iter().sum();
+            // Generate column targets that sum to the same grand total
+            // by generating n-1 values and computing the last one
+            proptest::collection::vec(positive_value(), ncols - 1).prop_map(
+                move |mut col_targets| {
+                    let partial_sum: f64 = col_targets.iter().sum();
+                    let last_col = grand_total - partial_sum;
+                    // Ensure the last value is positive
+                    if last_col > 0.0 {
+                        col_targets.push(last_col);
+                        (row_targets.clone(), col_targets)
+                    } else {
+                        // Fallback: scale to make it work
+                        let scale = grand_total / (partial_sum + 1.0);
+                        col_targets.iter_mut().for_each(|x| *x *= scale);
+                        col_targets.push(grand_total - col_targets.iter().sum::<f64>());
+                        (row_targets.clone(), col_targets)
+                    }
+                },
+            )
+        })
     }
 
     proptest! {

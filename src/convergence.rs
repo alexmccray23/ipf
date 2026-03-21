@@ -6,6 +6,7 @@ use num_traits::Float;
     derive(serde::Serialize, serde::Deserialize),
     serde(bound = "T: serde::Serialize + serde::de::DeserializeOwned")
 )]
+/// Configuration for the IPF solver's stopping criteria.
 pub struct ConvergenceConfig<T: Float> {
     pub max_iterations: usize, // default: 1000
     pub tolerance: T,
@@ -24,6 +25,7 @@ impl<T: Float> Default for ConvergenceConfig<T> {
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+/// Metric used to measure how close the current margins are to the targets.
 pub enum ConvergenceCriterion {
     /// max |`observed_margin` - `target_margin`|
     MaxAbsDiff,
@@ -39,6 +41,7 @@ pub enum ConvergenceCriterion {
     derive(serde::Serialize, serde::Deserialize),
     serde(bound = "T: serde::Serialize + serde::de::DeserializeOwned")
 )]
+/// Summary of the solver's outcome after [`IpfSolver::fit`](crate::IpfSolver::fit) returns.
 pub struct ConvergenceReport<T: Float> {
     pub converged: bool,
     pub iterations: usize,

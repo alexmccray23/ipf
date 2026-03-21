@@ -46,12 +46,18 @@ impl<T: Float> Default for ConstraintSet<T> {
 }
 
 impl<T: Float> ConstraintSet<T> {
-    #[must_use] 
+    /// Create an empty constraint set with no marginal constraints.
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             constraints: Vec::new(),
         }
     }
+    /// Add a complementary marginal constraint along `axis`.
+    ///
+    /// `targets` has one entry per cell in the sub-array formed by removing
+    /// `axis` from the shape (e.g. for a 3x4 matrix, `add(0, ...)` expects 4
+    /// column-sum targets, `add(1, ...)` expects 3 row-sum targets).
     pub fn add(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError<T>> {
         // Validate: no negative targets
         for (index, &target) in targets.iter().enumerate() {
@@ -147,13 +153,15 @@ pub struct ValidatedConstraints<T: Float> {
 }
 
 impl<T: Float> ValidatedConstraints<T> {
-    // No public constructor - only ConstraintSet::build() can produce this.
+    /// Returns the validated marginal constraints.
     pub fn constraints(&self) -> &[MarginalConstraint<T>] {
         &self.constraints
     }
+    /// Returns the grand total (sum of all targets), consistent across axes.
     pub const fn grand_total(&self) -> T {
         self.grand_total
     }
+    /// Returns the number of constrained axes.
     pub const fn num_axes(&self) -> usize {
         self.constraints.len()
     }
