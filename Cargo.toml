@@ -1,6 +1,6 @@
 [package]
 name = "ipf"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [features]
@@ -11,7 +11,7 @@ ndarray = ["dep:ndarray"]
 rayon = ["dep:rayon"]
 
 [dependencies]
-ndarray = { version = "0.16", optional = true }
+ndarray = { version = "0.17", optional = true }
 num-traits = "0.2.19"
 rayon = { version = "1.10", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
