@@ -2,6 +2,9 @@
 name = "ipf"
 version = "0.1.1"
 edition = "2024"
+license = "MIT"
+description = "Rust implementation of the iterative proportional fitting algorithm"
+readme = "README.md"
 
 [features]
 default = []
@@ -19,3 +22,4 @@ serde = { version = "1", features = ["derive"], optional = true }
 [dev-dependencies]
 proptest = "1.10.0"
 serde_json = "1"
+
