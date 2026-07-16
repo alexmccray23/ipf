@@ -1,11 +1,18 @@
 use num_traits::{Float, Zero};
 
+use crate::error::IpfError;
+use crate::layout;
+
 /// Trait for any rectangular data that IPF can operate on.
 ///
 /// Implement this for custom matrix types (e.g. `ndarray`, `nalgebra`) to use
 /// them with [`IpfSolver::fit`](crate::IpfSolver::fit). A built-in
 /// [`DenseMatrix`] implementation is provided for row-major flat `Vec` storage.
-pub trait IpfMatrix: Clone + Send + Sync {
+///
+/// The `Send + Sync` supertrait exists so the same trait works with the
+/// `rayon` feature's parallel paths; practically every matrix storage type
+/// satisfies it.
+pub trait IpfMatrix: Send + Sync {
     type Scalar: Float + Send + Sync;
 
     fn shape(&self) -> &[usize];
@@ -76,6 +83,7 @@ pub trait IpfMatrix: Clone + Send + Sync {
 ///
 /// Supports arbitrary dimensionality (1-D, 2-D, N-D) and provides optimized
 /// fast paths for 2-D margin computation and axis scaling.
+#[derive(Debug, Clone, PartialEq)]
 pub struct DenseMatrix<T: Float> {
     data: Vec<T>,
     shape: Vec<usize>,
@@ -125,23 +133,26 @@ mod dense_matrix_serde {
 impl<T: Float> DenseMatrix<T> {
     /// Create a new `DenseMatrix` from data and shape.
     /// Data should be in row-major order.
-    pub fn from_shape_vec(shape: Vec<usize>, data: Vec<T>) -> Result<Self, String> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpfError::DataShapeMismatch`] if the data length doesn't
+    /// match the product of the shape dimensions, or if that product
+    /// overflows `usize`.
+    pub fn from_shape_vec(shape: Vec<usize>, data: Vec<T>) -> Result<Self, IpfError> {
         // Validate that data length matches shape (with overflow check).
-        let expected_len: usize = shape
+        let expected_len = shape
             .iter()
-            .try_fold(1usize, |acc, &s| acc.checked_mul(s))
-            .ok_or_else(|| format!("Shape {shape:?} overflows usize"))?;
-        if data.len() != expected_len {
-            return Err(format!(
-                "Data length {} does not match shape {:?} (expected {})",
-                data.len(),
+            .try_fold(1usize, |acc, &s| acc.checked_mul(s));
+        if expected_len != Some(data.len()) {
+            return Err(IpfError::DataShapeMismatch {
                 shape,
-                expected_len
-            ));
+                data_len: data.len(),
+            });
         }
 
         // Compute strides (row-major)
-        let strides = Self::compute_strides(&shape);
+        let strides = layout::compute_strides(&shape);
 
         Ok(Self {
             data,
@@ -162,7 +173,7 @@ impl<T: Float> DenseMatrix<T> {
             .try_fold(1usize, |acc, &s| acc.checked_mul(s))
             .expect("Shape overflows usize");
         let data = vec![T::zero(); len];
-        let strides = Self::compute_strides(&shape);
+        let strides = layout::compute_strides(&shape);
 
         Self {
             data,
@@ -184,32 +195,15 @@ impl<T: Float> DenseMatrix<T> {
         let mut coords = vec![0usize; shape.len()];
         let mut data = Vec::with_capacity(len);
         for flat in 0..len {
-            Self::unflatten(flat, &shape, &mut coords);
+            layout::unflatten(flat, &shape, &mut coords);
             data.push(f(&coords));
         }
-        let strides = Self::compute_strides(&shape);
+        let strides = layout::compute_strides(&shape);
         Self {
             data,
             shape,
             strides,
         }
-    }
-
-    /// Convert a flat (row-major) index into N-D coordinates.
-    fn unflatten(mut flat: usize, shape: &[usize], out: &mut [usize]) {
-        for d in (0..shape.len()).rev() {
-            out[d] = flat % shape[d];
-            flat /= shape[d];
-        }
-    }
-
-    /// Compute row-major strides from shape.
-    fn compute_strides(shape: &[usize]) -> Vec<usize> {
-        let mut strides = vec![1; shape.len()];
-        for i in (0..shape.len().saturating_sub(1)).rev() {
-            strides[i] = strides[i + 1] * shape[i + 1];
-        }
-        strides
     }
 
     /// Compute flat index from multi-dimensional indices.
@@ -262,16 +256,6 @@ impl<T: Float> DenseMatrix<T> {
             offset += coord * self.strides[d];
         }
         offset
-    }
-}
-
-impl<T: Float> Clone for DenseMatrix<T> {
-    fn clone(&self) -> Self {
-        Self {
-            data: self.data.clone(),
-            shape: self.shape.clone(),
-            strides: self.strides.clone(),
-        }
     }
 }
 

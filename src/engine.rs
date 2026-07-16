@@ -2,8 +2,14 @@ use num_traits::Float;
 
 use crate::convergence::{ConvergenceConfig, ConvergenceCriterion, ConvergenceReport};
 use crate::error::IpfError;
+use crate::layout;
 use crate::marginals::{ConstraintKind, ConstraintSet, MarginalConstraint, ValidatedConstraints};
 use crate::types::{DenseMatrix, IpfMatrix};
+
+/// Minimum number of cells before the rayon path is used; below this,
+/// thread dispatch costs more than the serial pass saves.
+#[cfg(feature = "rayon")]
+const PARALLEL_MIN_CELLS: usize = 1 << 14;
 
 // ---------------------------------------------------------------------------
 // Scratch buffers: one allocation before the loop, zero inside it.
@@ -34,7 +40,7 @@ impl<T: Float + Send + Sync> ScratchBuffers<T> {
     fn new(
         shape: &[usize],
         constraints: &ValidatedConstraints<T>,
-        criterion: &ConvergenceCriterion,
+        criterion: ConvergenceCriterion,
         diagnostics: bool,
     ) -> Self {
         let max_margin_len = constraints
@@ -94,8 +100,11 @@ pub struct IpfSolver<T: Float + Send + Sync> {
     config: ConvergenceConfig<T>,
     #[cfg(feature = "diagnostics")]
     diagnostics: bool,
-    /// Margins below this threshold are treated as zero in the structural-zero
-    /// check. This prevents denormals from producing extreme scaling factors.
+    /// Base threshold for the structural-zero check. Scaled per constraint by
+    /// the mean absolute target (clamped to at least 1) before use, so it
+    /// behaves consistently whether targets sum to 30 or to hundreds of
+    /// millions. This prevents denormals and float dust from producing
+    /// extreme scaling factors.
     min_margin: T,
 }
 
@@ -130,18 +139,25 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
     /// Enable or disable runtime diagnostics (NaN/Inf scanning, residual history).
     /// Requires the `diagnostics` feature flag; this is a no-op otherwise.
     #[cfg(feature = "diagnostics")]
+    #[must_use]
     pub const fn diagnostics(mut self, enabled: bool) -> Self {
         self.diagnostics = enabled;
         self
     }
     /// No-op stub when the `diagnostics` feature is not enabled.
     #[cfg(not(feature = "diagnostics"))]
+    #[must_use]
     pub const fn diagnostics(self, _enabled: bool) -> Self {
         self
     }
-    /// Set the minimum margin threshold. Margins with absolute value below
-    /// this are treated as zero in the structural-zero check, preventing
-    /// denormals from producing extreme scaling factors.
+    /// Set the base minimum-margin threshold (default: `epsilon * 1e3`).
+    ///
+    /// For each constraint, margins with absolute value below
+    /// `threshold * max(mean_target, 1)` are treated as zero in the
+    /// structural-zero check, preventing denormals and float dust from
+    /// producing extreme scaling factors. The per-constraint scaling keeps
+    /// the check meaningful at any target magnitude.
+    #[must_use]
     pub const fn min_margin(mut self, threshold: T) -> Self {
         self.min_margin = threshold;
         self
@@ -163,7 +179,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         constraints: &ValidatedConstraints<T>,
     ) -> Result<ConvergenceReport<T>, IpfError> {
         let shape = matrix.shape().to_vec();
-        let strides = Self::compute_strides(&shape);
+        let strides = layout::compute_strides(&shape);
 
         // Validate constraint shapes against matrix up front.
         for c in constraints.constraints() {
@@ -183,20 +199,11 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         let mut scratch = ScratchBuffers::new(
             &shape,
             constraints,
-            &self.config.criterion,
+            self.config.criterion,
             diagnostics_enabled,
         );
 
-        // Margin-based criteria compare residuals against a threshold scaled
-        // by the constraint grand total, so `tolerance` is relative to the
-        // magnitude of the targets. `max(1)` keeps zero/small-total problems
-        // on an absolute scale. MaxRelativeChange is already scale-free.
-        let scale = constraints.grand_total().max(T::one());
-        let threshold = match self.config.criterion {
-            ConvergenceCriterion::MaxAbsDiff => self.config.tolerance * scale,
-            ConvergenceCriterion::SumSquaredDiff => self.config.tolerance * scale * scale,
-            ConvergenceCriterion::MaxRelativeChange => self.config.tolerance,
-        };
+        let threshold = self.convergence_threshold(self.config.criterion, constraints.grand_total());
 
         let mut iterations = 0usize;
         let mut converged = false;
@@ -267,6 +274,66 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         })
     }
 
+    /// Measure how close `matrix` currently is to satisfying `constraints`,
+    /// without modifying the matrix.
+    ///
+    /// Returns a [`ConvergenceReport`] with `iterations == 0`: `converged`
+    /// says whether the current margins already meet the configured
+    /// tolerance, and `final_residual` is the current residual. Useful after
+    /// external cell edits (e.g. weight trimming) to re-check convergence
+    /// without cloning the matrix and running a full [`fit`](Self::fit).
+    ///
+    /// `MaxRelativeChange` compares successive iterations and has no meaning
+    /// for a single snapshot, so this method falls back to `MaxAbsDiff` in
+    /// that case.
+    pub fn evaluate<M: IpfMatrix<Scalar = T>>(
+        &self,
+        matrix: &M,
+        constraints: &ValidatedConstraints<T>,
+    ) -> Result<ConvergenceReport<T>, IpfError> {
+        let shape = matrix.shape().to_vec();
+        let strides = layout::compute_strides(&shape);
+        for c in constraints.constraints() {
+            Self::validate_constraint_shape(c, &shape)?;
+        }
+
+        let criterion = match self.config.criterion {
+            ConvergenceCriterion::MaxRelativeChange => ConvergenceCriterion::MaxAbsDiff,
+            other => other,
+        };
+        let mut scratch = ScratchBuffers::new(&shape, constraints, criterion, false);
+
+        let residual = match criterion {
+            ConvergenceCriterion::SumSquaredDiff => {
+                Self::residual_sum_sq_diff(matrix, constraints, &mut scratch, &shape, &strides)
+            }
+            _ => Self::residual_max_abs_diff(matrix, constraints, &mut scratch, &shape, &strides),
+        };
+        let threshold = self.convergence_threshold(criterion, constraints.grand_total());
+
+        Ok(ConvergenceReport {
+            converged: !residual.is_nan() && residual <= threshold,
+            iterations: 0,
+            final_residual: residual,
+            residual_history: None,
+        })
+    }
+
+    /// Convergence threshold for a criterion: margin-based criteria compare
+    /// residuals against `tolerance` scaled by the constraint grand total, so
+    /// tolerance is relative to the magnitude of the targets. `max(1)` keeps
+    /// zero/small-total problems on an absolute scale. `MaxRelativeChange` is
+    /// already scale-free. `SumSquaredDiff` residuals scale quadratically,
+    /// hence the squared scale.
+    fn convergence_threshold(&self, criterion: ConvergenceCriterion, grand_total: T) -> T {
+        let scale = grand_total.max(T::one());
+        match criterion {
+            ConvergenceCriterion::MaxAbsDiff => self.config.tolerance * scale,
+            ConvergenceCriterion::SumSquaredDiff => self.config.tolerance * scale * scale,
+            ConvergenceCriterion::MaxRelativeChange => self.config.tolerance,
+        }
+    }
+
     /// Apply a single marginal constraint to the matrix.
     fn apply_constraint<M: IpfMatrix<Scalar = T>>(
         &self,
@@ -306,7 +373,19 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         }
 
         // Step 2: Compute scaling factors in bulk, checking for structural zeros.
-        let min_margin = self.min_margin;
+        // The zero threshold is relative to the constraint's mean target
+        // (clamped to >= 1) so it stays meaningful at any target magnitude;
+        // targets are validated non-negative, so a plain sum gives the mean.
+        let min_margin = if margin_len == 0 {
+            self.min_margin
+        } else {
+            let target_sum = constraint
+                .targets
+                .iter()
+                .fold(T::zero(), |acc, &t| acc + t);
+            let mean_target = target_sum / T::from(margin_len).unwrap();
+            self.min_margin * mean_target.max(T::one())
+        };
         for i in 0..margin_len {
             let target = constraint.targets[i];
             let current = scratch.margin_buf[i];
@@ -325,9 +404,9 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         // Step 3: Apply factors.
         match constraint.kind {
             ConstraintKind::Complementary => {
-                #[cfg(feature = "rayon")]
-                {
-                    if let Some(data) = matrix.flat_data_mut() {
+                if let Some(data) = matrix.flat_data_mut() {
+                    #[cfg(feature = "rayon")]
+                    if data.len() >= PARALLEL_MIN_CELLS {
                         Self::apply_factors_parallel(
                             data,
                             axis,
@@ -336,18 +415,21 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
                         );
                         return Ok(());
                     }
-                }
-
-                if matrix.supports_fast_axis_scale(axis) {
-                    for i in 0..margin_len {
-                        let factor = scratch.factor_buf[i];
-                        if factor == T::one() {
-                            continue;
+                    Self::apply_factors_flat(
+                        data,
+                        shape,
+                        strides,
+                        axis,
+                        &scratch.factor_buf[..margin_len],
+                    );
+                } else if matrix.supports_fast_axis_scale(axis) {
+                    for (i, &factor) in scratch.factor_buf[..margin_len].iter().enumerate() {
+                        if factor != T::one() {
+                            matrix.scale_axis_slice(axis, i, factor);
                         }
-                        matrix.scale_axis_slice(axis, i, factor);
                     }
                 } else {
-                    self.apply_factors_generic(
+                    Self::apply_factors_generic(
                         matrix,
                         axis,
                         &scratch.factor_buf[..margin_len],
@@ -380,18 +462,63 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         Ok(())
     }
 
+    /// Apply complementary-margin factors to flat row-major data in a single
+    /// sequential pass.
+    ///
+    /// For a cell with outer coordinate `o` (flattened dims before `axis`)
+    /// and inner offset `i` (flattened dims after `axis`, i.e. within one
+    /// `strides[axis]` run), the factor index is `o * inner + i` — its
+    /// position in the sub-array formed by removing `axis`. Visiting cells in
+    /// storage order keeps this cache-friendly, unlike walking one strided
+    /// axis-slice per factor.
+    fn apply_factors_flat(
+        data: &mut [T],
+        shape: &[usize],
+        strides: &[usize],
+        axis: usize,
+        factors: &[T],
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        let inner = strides[axis]; // product of dims after `axis`
+        let axis_len = shape[axis];
+
+        if inner == 1 {
+            // `axis` is the innermost dimension: each contiguous run of
+            // `axis_len` cells shares the factor of its outer coordinate.
+            for (chunk, &factor) in data.chunks_mut(axis_len).zip(factors) {
+                if factor != T::one() {
+                    for v in chunk {
+                        *v = *v * factor;
+                    }
+                }
+            }
+            return;
+        }
+
+        let block = inner * axis_len; // cells per outer coordinate
+        for (o, outer_chunk) in data.chunks_mut(block).enumerate() {
+            let block_factors = &factors[o * inner..(o + 1) * inner];
+            for axis_run in outer_chunk.chunks_mut(inner) {
+                for (v, &factor) in axis_run.iter_mut().zip(block_factors) {
+                    if factor != T::one() {
+                        *v = *v * factor;
+                    }
+                }
+            }
+        }
+    }
+
     /// Generic N-dimensional factor application. Works for any `IpfMatrix`
     /// regardless of memory layout, but goes through `get`/`set` per element.
     fn apply_factors_generic<M: IpfMatrix<Scalar = T>>(
-        &self,
         matrix: &mut M,
         axis: usize,
         factors: &[T],
         shape: &[usize],
         index_buf: &mut [usize],
     ) {
-        let ndim = shape.len();
-
         // We iterate over every cell in the matrix. For each cell, the
         // coordinate along the *non-axis* dimensions determines which
         // factor to apply. We use the "margin index" — the position in
@@ -413,20 +540,20 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             .filter(|&(d, _)| d != axis)
             .map(|(_, &s)| s)
             .collect();
-        let margin_strides = Self::compute_strides(&margin_shape);
+        let margin_strides = layout::compute_strides(&margin_shape);
 
         for flat in 0..total {
             // Decompose flat index into N-D coordinates.
-            Self::unflatten(flat, shape, index_buf);
+            layout::unflatten(flat, shape, index_buf);
 
             // Compute the margin index from coordinates on all axes except `axis`.
             let mut margin_idx = 0usize;
             let mut stride_pos = 0;
-            for d in 0..ndim {
+            for (d, &coord) in index_buf.iter().enumerate() {
                 if d == axis {
                     continue;
                 }
-                margin_idx += index_buf[d] * margin_strides[stride_pos];
+                margin_idx += coord * margin_strides[stride_pos];
                 stride_pos += 1;
             }
 
@@ -454,7 +581,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             .filter(|&(d, _)| d != axis)
             .map(|(_, &s)| s)
             .collect();
-        let margin_strides = Self::compute_strides(&margin_shape);
+        let margin_strides = layout::compute_strides(&margin_shape);
 
         data.par_iter_mut().enumerate().for_each(|(flat, val)| {
             // Decompose flat index into N-D coordinates, then compute margin index.
@@ -507,14 +634,14 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             return;
         }
         for block in data.chunks(block_size) {
-            for l in 0..levels {
-                let start = l * stride;
-                let end = start + stride;
+            // Within a block, level `l` owns the contiguous run of `stride`
+            // cells starting at `l * stride`.
+            for (b, run) in buf.iter_mut().zip(block.chunks(stride)) {
                 let mut sum = T::zero();
-                for &v in &block[start..end] {
+                for &v in run {
                     sum = sum + v;
                 }
-                buf[l] = buf[l] + sum;
+                *b = *b + sum;
             }
         }
     }
@@ -532,7 +659,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         }
         let total: usize = shape.iter().product();
         for flat in 0..total {
-            Self::unflatten(flat, shape, index_buf);
+            layout::unflatten(flat, shape, index_buf);
             let level = index_buf[axis];
             buf[level] = buf[level] + matrix.get(index_buf);
         }
@@ -558,14 +685,11 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             return;
         }
         for block in data.chunks_mut(block_size) {
-            for l in 0..levels {
-                let factor = factors[l];
+            for (&factor, run) in factors.iter().zip(block.chunks_mut(stride)) {
                 if factor == T::one() {
                     continue;
                 }
-                let start = l * stride;
-                let end = start + stride;
-                for val in &mut block[start..end] {
+                for val in run {
                     *val = *val * factor;
                 }
             }
@@ -582,7 +706,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
     ) {
         let total: usize = shape.iter().product();
         for flat in 0..total {
-            Self::unflatten(flat, shape, index_buf);
+            layout::unflatten(flat, shape, index_buf);
             let level = index_buf[axis];
             let factor = factors[level];
             if factor != T::one() {
@@ -590,15 +714,6 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
                 matrix.set(index_buf, val * factor);
             }
         }
-    }
-
-    /// Compute row-major strides from shape.
-    fn compute_strides(shape: &[usize]) -> Vec<usize> {
-        let mut strides = vec![1; shape.len()];
-        for i in (0..shape.len().saturating_sub(1)).rev() {
-            strides[i] = strides[i + 1] * shape[i + 1];
-        }
-        strides
     }
 
     /// Compute convergence residual based on the configured criterion.
@@ -747,7 +862,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         } else {
             // Slow path: use index_buf from scratch instead of allocating.
             for (flat, &old) in prev[..total].iter().enumerate() {
-                Self::unflatten(flat, shape, &mut scratch.index_buf);
+                layout::unflatten(flat, shape, &mut scratch.index_buf);
                 let cur = matrix.get(&scratch.index_buf);
 
                 let denom = old.abs().max(T::epsilon());
@@ -815,7 +930,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         // Slow path: use caller-provided index_buf.
         let total: usize = shape.iter().product();
         for (flat, b) in buf[..total].iter_mut().enumerate() {
-            Self::unflatten(flat, shape, index_buf);
+            layout::unflatten(flat, shape, index_buf);
             *b = matrix.get(index_buf);
         }
     }
@@ -831,7 +946,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         if let Some(data) = matrix.flat_data() {
             for (flat, &val) in data.iter().enumerate() {
                 if !val.is_finite() {
-                    Self::unflatten(flat, shape, index_buf);
+                    layout::unflatten(flat, shape, index_buf);
                     return Err(IpfError::Diverged {
                         indices: index_buf.to_vec(),
                     });
@@ -842,7 +957,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         // Slow path.
         let total: usize = shape.iter().product();
         for flat in 0..total {
-            Self::unflatten(flat, shape, index_buf);
+            layout::unflatten(flat, shape, index_buf);
             let val = matrix.get(index_buf);
             if !val.is_finite() {
                 return Err(IpfError::Diverged {
@@ -851,14 +966,6 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             }
         }
         Ok(())
-    }
-
-    /// Convert a flat (row-major) index into N-D coordinates.
-    fn unflatten(mut flat: usize, shape: &[usize], out: &mut [usize]) {
-        for d in (0..shape.len()).rev() {
-            out[d] = flat % shape[d];
-            flat /= shape[d];
-        }
     }
 }
 
@@ -872,8 +979,8 @@ pub fn ipf_2d<T: Float + Send + Sync>(
     col_targets: &[T],
 ) -> Result<ConvergenceReport<T>, IpfError> {
     let constraints = ConstraintSet::new()
-        .add(1, row_targets.to_vec())?
-        .add(0, col_targets.to_vec())?
+        .add_complementary(1, row_targets.to_vec())?
+        .add_complementary(0, col_targets.to_vec())?
         .build()?;
     IpfSolver::new().fit(matrix, &constraints)
 }
@@ -886,14 +993,7 @@ pub fn ipf_2d_flat<T: Float + Send + Sync>(
     row_targets: &[T],
     col_targets: &[T],
 ) -> Result<(Vec<T>, ConvergenceReport<T>), IpfError> {
-    let mut matrix =
-        DenseMatrix::from_shape_vec(vec![nrows, ncols], data.to_vec()).map_err(|_| {
-            IpfError::ShapeMismatch {
-                axis: 0,
-                expected: nrows * ncols,
-                got: data.len(),
-            }
-        })?;
+    let mut matrix = DenseMatrix::from_shape_vec(vec![nrows, ncols], data.to_vec())?;
     let report = ipf_2d(&mut matrix, row_targets, col_targets)?;
     let fitted = matrix.flat_data().unwrap().to_vec();
     Ok((fitted, report))
@@ -905,66 +1005,11 @@ mod tests {
     use crate::convergence::ConvergenceCriterion;
 
     #[test]
-    fn test_new_creates_default_solver() {
-        let solver = IpfSolver::<f64>::new();
-        // Should create a solver with default config
-        // We'll verify via the fit method behavior later, but for now
-        // just ensure it constructs without panic
-        drop(solver);
-    }
-
-    #[test]
-    fn test_with_config_uses_custom_config() {
-        let config = ConvergenceConfig {
-            max_iterations: 500,
-            tolerance: 1e-8,
-            criterion: ConvergenceCriterion::SumSquaredDiff,
-        };
-        let solver = IpfSolver::<f64>::with_config(config);
-        // Should create a solver with the custom config
-        drop(solver);
-    }
-
-    #[test]
-    fn test_diagnostics_builder() {
-        let solver = IpfSolver::<f64>::new().diagnostics(true);
-        // Should enable diagnostics
-        drop(solver);
-
-        let solver = IpfSolver::<f64>::new().diagnostics(false);
-        // Should disable diagnostics
-        drop(solver);
-    }
-
-    #[test]
-    fn test_builder_chain() {
-        let config = ConvergenceConfig {
-            max_iterations: 100,
-            tolerance: 1e-6,
-            criterion: ConvergenceCriterion::MaxRelativeChange,
-        };
-        let solver = IpfSolver::<f64>::with_config(config).diagnostics(true);
-        // Should be able to chain builder methods
-        drop(solver);
-    }
-
-    #[test]
     fn test_default_config_values() {
         let default_config = ConvergenceConfig::<f64>::default();
         assert_eq!(default_config.max_iterations, 1000);
         assert!((default_config.tolerance - 1e-10).abs() < 1e-15);
-        matches!(default_config.criterion, ConvergenceCriterion::MaxAbsDiff);
-    }
-
-    #[test]
-    fn test_config_with_different_types() {
-        // Test that it works with f32
-        let solver_f32 = IpfSolver::<f32>::new();
-        drop(solver_f32);
-
-        // Test that it works with f64
-        let solver_f64 = IpfSolver::<f64>::new();
-        drop(solver_f64);
+        assert_eq!(default_config.criterion, ConvergenceCriterion::MaxAbsDiff);
     }
 
     #[test]
@@ -978,18 +1023,13 @@ mod tests {
         let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2], vec![1.0, 1.0, 1.0, 1.0])
             .expect("Failed to create matrix");
 
-        // Let me verify what margin(0) and margin(1) return
-        println!("Initial matrix margins:");
-        println!("margin(0): {:?}", matrix.margin(0)); // Should be column sums
-        println!("margin(1): {:?}", matrix.margin(1)); // Should be row sums
-
         // Set row targets: [10, 20] (total = 30)
         // Set col targets: [12, 18] (total = 30)
         // Note: axis 0 -> column sums, axis 1 -> row sums
         let constraints = ConstraintSet::new()
-            .add(0, vec![10.0, 20.0])
+            .add_complementary(0, vec![10.0, 20.0])
             .expect("Failed to add constraint for axis 0 (column sums)")
-            .add(1, vec![12.0, 18.0])
+            .add_complementary(1, vec![12.0, 18.0])
             .expect("Failed to add constraint for axis 1 (row sums)")
             .build()
             .expect("Failed to build constraints");
@@ -1027,9 +1067,9 @@ mod tests {
         // but the first column sum is 0 + 1 = 1
         // This should work fine
         let constraints = ConstraintSet::new()
-            .add(0, vec![5.0, 10.0])
+            .add_complementary(0, vec![5.0, 10.0])
             .expect("Failed to add row constraint")
-            .add(1, vec![5.0, 10.0])
+            .add_complementary(1, vec![5.0, 10.0])
             .expect("Failed to add col constraint")
             .build()
             .expect("Failed to build constraints");
@@ -1055,9 +1095,9 @@ mod tests {
 
         // Set row targets where the zero row has nonzero target
         let constraints = ConstraintSet::new()
-            .add(0, vec![5.0, 10.0])
+            .add_complementary(0, vec![5.0, 10.0])
             .expect("Failed to add row constraint")
-            .add(1, vec![7.5, 7.5])
+            .add_complementary(1, vec![7.5, 7.5])
             .expect("Failed to add col constraint")
             .build()
             .expect("Failed to build constraints");
@@ -1202,7 +1242,7 @@ mod tests {
     fn test_fit_axis_out_of_bounds_complementary() {
         let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2], vec![1.0; 4]).unwrap();
         let constraints = ConstraintSet::new()
-            .add(7, vec![1.0; 4])
+            .add_complementary(7, vec![1.0; 4])
             .unwrap()
             .build()
             .unwrap();
@@ -1221,9 +1261,9 @@ mod tests {
         let mut matrix =
             DenseMatrix::from_shape_vec(vec![2, 2], vec![f64::NAN, 1.0, 1.0, 1.0]).unwrap();
         let constraints = ConstraintSet::new()
-            .add(0, vec![10.0, 20.0])
+            .add_complementary(0, vec![10.0, 20.0])
             .unwrap()
-            .add(1, vec![12.0, 18.0])
+            .add_complementary(1, vec![12.0, 18.0])
             .unwrap()
             .build()
             .unwrap();
@@ -1244,9 +1284,9 @@ mod tests {
         let mut matrix =
             DenseMatrix::from_shape_vec(vec![2, 2], vec![f64::NAN, 1.0, 1.0, 1.0]).unwrap();
         let constraints = ConstraintSet::new()
-            .add(0, vec![10.0, 20.0])
+            .add_complementary(0, vec![10.0, 20.0])
             .unwrap()
-            .add(1, vec![12.0, 18.0])
+            .add_complementary(1, vec![12.0, 18.0])
             .unwrap()
             .build()
             .unwrap();
@@ -1274,9 +1314,9 @@ mod tests {
         col_targets.push(total - partial);
 
         let constraints = ConstraintSet::new()
-            .add(1, row_targets)
+            .add_complementary(1, row_targets)
             .unwrap()
-            .add(0, col_targets)
+            .add_complementary(0, col_targets)
             .unwrap()
             .build()
             .unwrap();
@@ -1308,9 +1348,9 @@ mod tests {
         let col_targets = vec![total / n as f64; n];
 
         let constraints = ConstraintSet::new()
-            .add(1, row_targets)
+            .add_complementary(1, row_targets)
             .unwrap()
-            .add(0, col_targets)
+            .add_complementary(0, col_targets)
             .unwrap()
             .build()
             .unwrap();
@@ -1319,6 +1359,81 @@ mod tests {
             .fit(&mut matrix, &constraints)
             .unwrap();
         assert!(report.converged);
+    }
+
+    #[test]
+    fn test_evaluate_reports_without_fitting() {
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2], vec![1.0; 4]).unwrap();
+        let constraints = ConstraintSet::new()
+            .add_complementary(0, vec![10.0, 20.0])
+            .unwrap()
+            .add_complementary(1, vec![12.0, 18.0])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let solver = IpfSolver::new();
+        let before = solver.evaluate(&matrix, &constraints).unwrap();
+        assert!(!before.converged);
+        assert_eq!(before.iterations, 0);
+        // Seed margins are [2, 2] vs targets [10, 20] → residual 18.
+        assert!((before.final_residual - 18.0).abs() < 1e-12);
+
+        solver.fit(&mut matrix, &constraints).unwrap();
+        let after = solver.evaluate(&matrix, &constraints).unwrap();
+        assert!(after.converged);
+        assert!(after.final_residual < before.final_residual);
+    }
+
+    #[test]
+    fn test_evaluate_validates_constraints() {
+        let matrix = DenseMatrix::from_shape_vec(vec![2, 2], vec![1.0; 4]).unwrap();
+        let constraints = ConstraintSet::new()
+            .add_1d(9, vec![1.0, 1.0])
+            .unwrap()
+            .build()
+            .unwrap();
+        let result = IpfSolver::new().evaluate(&matrix, &constraints);
+        assert!(matches!(
+            result,
+            Err(IpfError::AxisOutOfBounds { axis: 9, ndim: 2 })
+        ));
+    }
+
+    #[test]
+    fn test_fit_3d_complementary_all_axes() {
+        // Exercises both branches of the flat factor application: inner > 1
+        // (axes 0 and 1) and inner == 1 (axis 2). Targets come from a real
+        // reference table so the three margin tables are mutually consistent.
+        let reference =
+            DenseMatrix::from_shape_vec(vec![2, 3, 2], (1..=12).map(f64::from).collect()).unwrap();
+        let t0 = reference.margin(0); // len 3*2
+        let t1 = reference.margin(1); // len 2*2
+        let t2 = reference.margin(2); // len 2*3
+
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 3, 2], vec![1.0; 12]).unwrap();
+        let constraints = ConstraintSet::new()
+            .add_complementary(0, t0.clone())
+            .unwrap()
+            .add_complementary(1, t1.clone())
+            .unwrap()
+            .add_complementary(2, t2.clone())
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let report = IpfSolver::new().fit(&mut matrix, &constraints).unwrap();
+        assert!(report.converged);
+
+        for (axis, targets) in [(0, &t0), (1, &t1), (2, &t2)] {
+            let margins = matrix.margin(axis);
+            for (i, (&m, &t)) in margins.iter().zip(targets.iter()).enumerate() {
+                assert!(
+                    (m - t).abs() < 1e-6,
+                    "axis {axis} margin {i}: got {m}, expected {t}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1358,7 +1473,7 @@ mod tests {
         // other dims), all zero since there are no cells.
         let mut matrix = DenseMatrix::from_shape_vec(vec![2, 0], vec![]).unwrap();
         let constraints = ConstraintSet::new()
-            .add(1, vec![0.0, 0.0])
+            .add_complementary(1, vec![0.0, 0.0])
             .unwrap()
             .build()
             .unwrap();
@@ -1398,7 +1513,7 @@ mod proptests {
 
     // Generate a positive f64 in a reasonable range for IPF
     fn positive_value() -> impl Strategy<Value = f64> {
-        (0.1f64..100.0f64)
+        0.1f64..100.0f64
     }
 
     // Generate consistent row and column targets for a given matrix size
@@ -1434,12 +1549,8 @@ mod proptests {
     proptest! {
         #[test]
         fn prop_ipf_converges_and_matches_targets(
-            nrows in 2usize..10,
-            ncols in 2usize..10,
             (row_targets, col_targets) in (2usize..10, 2usize..10)
-                .prop_flat_map(|(nr, nc)| consistent_targets(nr, nc).prop_map(move |t| (nr, nc, t)))
-                .prop_filter("size matches", |(nr, nc, (rt, ct))| rt.len() == *nr && ct.len() == *nc)
-                .prop_map(|(nr, nc, t)| t)
+                .prop_flat_map(|(nr, nc)| consistent_targets(nr, nc))
         ) {
             // Generate a random seed matrix with positive values
             let nrows = row_targets.len();
@@ -1453,8 +1564,8 @@ mod proptests {
 
             // Build constraints
             let constraints = ConstraintSet::new()
-                .add(1, row_targets.clone()).expect("Failed to add row constraint")
-                .add(0, col_targets.clone()).expect("Failed to add col constraint")
+                .add_complementary(1, row_targets.clone()).expect("Failed to add row constraint")
+                .add_complementary(0, col_targets.clone()).expect("Failed to add col constraint")
                 .build().expect("Failed to build constraints");
 
             // Run IPF
@@ -1511,8 +1622,8 @@ mod proptests {
             let expected_grand_total: f64 = row_targets.iter().sum();
 
             let constraints = ConstraintSet::new()
-                .add(1, row_targets.clone()).expect("Failed to add row constraint")
-                .add(0, col_targets.clone()).expect("Failed to add col constraint")
+                .add_complementary(1, row_targets.clone()).expect("Failed to add row constraint")
+                .add_complementary(0, col_targets.clone()).expect("Failed to add col constraint")
                 .build().expect("Failed to build constraints");
 
             let solver = IpfSolver::new();
@@ -1550,8 +1661,8 @@ mod proptests {
             ).expect("Failed to create matrix");
 
             let constraints = ConstraintSet::new()
-                .add(1, row_targets.clone()).expect("Failed to add row constraint")
-                .add(0, col_targets.clone()).expect("Failed to add col constraint")
+                .add_complementary(1, row_targets.clone()).expect("Failed to add row constraint")
+                .add_complementary(0, col_targets.clone()).expect("Failed to add col constraint")
                 .build().expect("Failed to build constraints");
 
             let solver = IpfSolver::new();

@@ -22,6 +22,13 @@ pub enum IpfError {
     Diverged { indices: Vec<usize> },
     /// Matrices have different shapes (e.g. in `cell_weights`).
     MatrixShapeMismatch { expected: Vec<usize>, got: Vec<usize> },
+    /// Data length doesn't match the product of the shape dimensions
+    /// (or that product overflows `usize`).
+    DataShapeMismatch { shape: Vec<usize>, data_len: usize },
+    /// In `cell_weights`: a cell that is zero in the original matrix is
+    /// nonzero in the fitted matrix (violates the IPF invariant that
+    /// structural zeros stay zero). `index` is the flat cell index.
+    ZeroCellNonzeroFit { index: usize },
 }
 
 impl fmt::Display for IpfError {
@@ -65,6 +72,13 @@ impl fmt::Display for IpfError {
             Self::MatrixShapeMismatch { expected, got } => {
                 write!(f, "matrix shape mismatch: expected {expected:?}, got {got:?}")
             }
+            Self::DataShapeMismatch { shape, data_len } => {
+                write!(f, "data length {data_len} does not match shape {shape:?}")
+            }
+            Self::ZeroCellNonzeroFit { index } => write!(
+                f,
+                "cell {index} is zero in the original matrix but nonzero in the fitted matrix"
+            ),
         }
     }
 }

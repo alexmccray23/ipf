@@ -68,10 +68,16 @@ impl<T: Float> ConstraintSet<T> {
     }
     /// Add a complementary marginal constraint along `axis`.
     ///
-    /// `targets` has one entry per cell in the sub-array formed by removing
-    /// `axis` from the shape (e.g. for a 3x4 matrix, `add(0, ...)` expects 4
-    /// column-sum targets, `add(1, ...)` expects 3 row-sum targets).
-    pub fn add(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError> {
+    /// `targets` has one entry per cell in the sub-array formed by *removing*
+    /// `axis` from the shape (e.g. for a 3x4 matrix, `add_complementary(0, ...)`
+    /// expects 4 column-sum targets, `add_complementary(1, ...)` expects 3
+    /// row-sum targets).
+    ///
+    /// Note the deliberate contrast with [`add_1d`](Self::add_1d): there,
+    /// `axis` names the dimension the targets belong to; here, it names the
+    /// dimension being summed away. In 2-D, `add_complementary(0, t)` and
+    /// `add_1d(1, t)` describe the same constraint.
+    pub fn add_complementary(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError> {
         validate_targets(axis, &targets)?;
         self.constraints.push(MarginalConstraint {
             axis,
@@ -81,12 +87,22 @@ impl<T: Float> ConstraintSet<T> {
         Ok(self)
     }
 
+    /// Deprecated alias for [`add_complementary`](Self::add_complementary).
+    #[deprecated(
+        since = "0.2.0",
+        note = "renamed to `add_complementary`; for one-target-per-level raking constraints use `add_1d`"
+    )]
+    pub fn add(self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError> {
+        self.add_complementary(axis, targets)
+    }
+
     /// Add a 1-D marginal constraint: "The sum over all other dimensions for
     /// each level of `axis` must equal `targets`."
     ///
-    /// Unlike [`add`](Self::add), the target vector has one entry per level of
-    /// `axis` (i.e. `targets.len() == shape[axis]`), not one entry per cell in
-    /// the complementary sub-array.
+    /// Unlike [`add_complementary`](Self::add_complementary), the target
+    /// vector has one entry per level of `axis` (i.e.
+    /// `targets.len() == shape[axis]`), not one entry per cell in the
+    /// complementary sub-array. This is the classical survey-raking form.
     pub fn add_1d(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError> {
         validate_targets(axis, &targets)?;
         self.constraints.push(MarginalConstraint {
@@ -198,14 +214,14 @@ mod tests {
     #[test]
     fn test_add_single_constraint() {
         let cs = ConstraintSet::<f64>::new();
-        let result = cs.add(0, vec![10.0, 20.0, 30.0]);
+        let result = cs.add_complementary(0, vec![10.0, 20.0, 30.0]);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_add_constraint_with_negative_target() {
         let cs = ConstraintSet::<f64>::new();
-        let result = cs.add(0, vec![10.0, -5.0, 30.0]);
+        let result = cs.add_complementary(0, vec![10.0, -5.0, 30.0]);
         assert!(result.is_err());
         match result {
             Err(IpfError::NegativeTarget { axis, index }) => {
@@ -218,7 +234,7 @@ mod tests {
 
     #[test]
     fn test_add_constraint_with_nan_target() {
-        let result = ConstraintSet::<f64>::new().add(0, vec![10.0, f64::NAN, 30.0]);
+        let result = ConstraintSet::<f64>::new().add_complementary(0, vec![10.0, f64::NAN, 30.0]);
         assert!(matches!(
             result,
             Err(IpfError::NonFiniteTarget { axis: 0, index: 1 })
@@ -227,7 +243,7 @@ mod tests {
 
     #[test]
     fn test_add_constraint_with_infinite_target() {
-        let result = ConstraintSet::<f64>::new().add(1, vec![10.0, f64::INFINITY]);
+        let result = ConstraintSet::<f64>::new().add_complementary(1, vec![10.0, f64::INFINITY]);
         assert!(matches!(
             result,
             Err(IpfError::NonFiniteTarget { axis: 1, index: 1 })
@@ -246,9 +262,9 @@ mod tests {
     #[test]
     fn test_duplicate_axis_same_kind_rejected() {
         let result = ConstraintSet::<f64>::new()
-            .add(0, vec![10.0, 20.0])
+            .add_complementary(0, vec![10.0, 20.0])
             .unwrap()
-            .add(0, vec![20.0, 10.0])
+            .add_complementary(0, vec![20.0, 10.0])
             .unwrap()
             .build();
         assert!(matches!(result, Err(IpfError::DuplicateAxis { axis: 0 })));
@@ -270,7 +286,7 @@ mod tests {
         // Complementary and 1-D constraints on the same axis constrain
         // different sums; both may be present.
         let result = ConstraintSet::<f64>::new()
-            .add(0, vec![15.0, 15.0])
+            .add_complementary(0, vec![15.0, 15.0])
             .unwrap()
             .add_1d(0, vec![10.0, 20.0])
             .unwrap()
@@ -281,8 +297,8 @@ mod tests {
     #[test]
     fn test_add_multiple_constraints() {
         let cs = ConstraintSet::<f64>::new();
-        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
-        let cs = cs.add(1, vec![15.0, 15.0]).expect("Failed to add axis 1");
+        let cs = cs.add_complementary(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add_complementary(1, vec![15.0, 15.0]).expect("Failed to add axis 1");
         let result = cs.build();
         assert!(result.is_ok());
     }
@@ -290,8 +306,8 @@ mod tests {
     #[test]
     fn test_inconsistent_marginals() {
         let cs = ConstraintSet::<f64>::new();
-        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
-        let cs = cs.add(1, vec![10.0, 15.0]).expect("Failed to add axis 1");
+        let cs = cs.add_complementary(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add_complementary(1, vec![10.0, 15.0]).expect("Failed to add axis 1");
         let result = cs.build();
         assert!(result.is_err());
         match result {
@@ -311,8 +327,8 @@ mod tests {
     #[test]
     fn test_validated_constraints_getters() {
         let cs = ConstraintSet::<f64>::new();
-        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
-        let cs = cs.add(1, vec![15.0, 15.0]).expect("Failed to add axis 1");
+        let cs = cs.add_complementary(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add_complementary(1, vec![15.0, 15.0]).expect("Failed to add axis 1");
         let validated = cs.build().expect("Failed to build");
 
         // Test grand_total
@@ -334,7 +350,7 @@ mod tests {
     fn test_zero_targets() {
         // Zero targets should be valid
         let cs = ConstraintSet::<f64>::new();
-        let cs = cs.add(0, vec![0.0, 0.0]).expect("Failed to add axis 0");
+        let cs = cs.add_complementary(0, vec![0.0, 0.0]).expect("Failed to add axis 0");
         let result = cs.build();
         assert!(result.is_ok());
         let validated = result.unwrap();
@@ -345,7 +361,7 @@ mod tests {
     fn test_single_constraint() {
         // Single constraint should build successfully
         let cs = ConstraintSet::<f64>::new();
-        let cs = cs.add(0, vec![5.0, 10.0, 15.0]).expect("Failed to add axis 0");
+        let cs = cs.add_complementary(0, vec![5.0, 10.0, 15.0]).expect("Failed to add axis 0");
         let result = cs.build();
         assert!(result.is_ok());
         let validated = result.unwrap();
@@ -357,10 +373,10 @@ mod tests {
     fn test_very_small_tolerance() {
         // Differences within tolerance should pass
         let cs = ConstraintSet::<f64>::new();
-        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add_complementary(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
         // Add a constraint with a tiny difference (within 1e-10 tolerance)
         let cs = cs
-            .add(1, vec![15.0, 15.0 + 1e-11])
+            .add_complementary(1, vec![15.0, 15.0 + 1e-11])
             .expect("Failed to add axis 1");
         let result = cs.build();
         assert!(result.is_ok());
@@ -370,7 +386,7 @@ mod tests {
     fn test_empty_targets() {
         // Empty targets vector should be valid
         let cs = ConstraintSet::<f64>::new();
-        let cs = cs.add(0, vec![]).expect("Failed to add axis 0");
+        let cs = cs.add_complementary(0, vec![]).expect("Failed to add axis 0");
         let result = cs.build();
         assert!(result.is_ok());
         let validated = result.unwrap();
@@ -381,8 +397,8 @@ mod tests {
     fn test_build_with_custom_tolerance() {
         // Test with a looser tolerance
         let cs = ConstraintSet::<f64>::new();
-        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
-        let cs = cs.add(1, vec![15.0, 15.01]).expect("Failed to add axis 1");
+        let cs = cs.add_complementary(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add_complementary(1, vec![15.0, 15.01]).expect("Failed to add axis 1");
 
         // Should fail with default tight tolerance
         let result_default = cs.clone().build();
@@ -397,8 +413,8 @@ mod tests {
     fn test_build_with_tight_tolerance() {
         // Test with a tighter tolerance than default
         let cs = ConstraintSet::<f64>::new();
-        let cs = cs.add(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
-        let cs = cs.add(1, vec![15.0, 15.0 + 1e-11]).expect("Failed to add axis 1");
+        let cs = cs.add_complementary(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
+        let cs = cs.add_complementary(1, vec![15.0, 15.0 + 1e-11]).expect("Failed to add axis 1");
 
         // Should pass with default tolerance (1e-10)
         let result_default = cs.clone().build();

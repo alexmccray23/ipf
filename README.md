@@ -73,14 +73,18 @@ let mut matrix = DenseMatrix::from_fn(vec![4, 3, 2], |idx| {
 
 // Complementary constraints (one target per cell in the complementary sub-array)
 let constraints = ConstraintSet::new()
-    .add(0, axis_0_targets)?
-    .add(1, axis_1_targets)?
-    .add(2, axis_2_targets)?
+    .add_complementary(0, axis_0_targets)?
+    .add_complementary(1, axis_1_targets)?
+    .add_complementary(2, axis_2_targets)?
     .build()?;
 ```
 
 For 1-D (survey-raking) constraints where each target vector has one entry per
-level of the axis (i.e. `targets.len() == shape[axis]`), use `add_1d`:
+level of the axis (i.e. `targets.len() == shape[axis]`), use `add_1d`. Note the
+axis convention difference between the two: `add_complementary(axis, ...)` names
+the dimension being *summed away*, while `add_1d(axis, ...)` names the dimension
+the targets *belong to*. In 2-D, `add_complementary(0, t)` and `add_1d(1, t)`
+describe the same constraint.
 
 ```rust
 // 1-D constraints (classical raking: one target per level of each axis)
@@ -140,9 +144,10 @@ met. `MaxRelativeChange` is already scale-free and uses `tolerance` directly.
 - **Structural zeros**: a zero cell in the seed stays zero throughout fitting. A
   zero observed margin paired with a nonzero target is detected and reported as
   `IpfError::StructuralZero` on the first iteration.
-- **Denormal protection**: a configurable `min_margin` threshold (default:
-  `epsilon * 1e3`) prevents near-zero margins from producing extreme scaling
-  factors.
+- **Denormal protection**: a configurable `min_margin` base threshold (default:
+  `epsilon * 1e3`), scaled per constraint by the mean target (clamped to at
+  least 1), prevents near-zero margins from producing extreme scaling factors
+  at any target magnitude.
 - **Non-finite guards**: NaN or infinite targets are rejected at constraint
   construction (`IpfError::NonFiniteTarget`), and a NaN appearing in the seed
   or during fitting stops iteration immediately with `converged: false` and a

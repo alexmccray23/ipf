@@ -12,7 +12,7 @@ use crate::types::{DenseMatrix, IpfMatrix};
 ///
 /// - Both zero → weight 0.0 (structural zero, no records to weight)
 /// - Original > 0, fitted 0 → weight 0.0 (scale to nothing)
-/// - Original 0, fitted > 0 → `IpfError::StructuralZero` (IPF invariant violation)
+/// - Original 0, fitted > 0 → [`IpfError::ZeroCellNonzeroFit`] (IPF invariant violation)
 pub fn cell_weights<T: Float + Send + Sync>(
     original: &DenseMatrix<T>,
     fitted: &DenseMatrix<T>,
@@ -32,7 +32,7 @@ pub fn cell_weights<T: Float + Send + Sync>(
     for (i, (&o, &f)) in orig_data.iter().zip(fit_data.iter()).enumerate() {
         if o == zero {
             if f != zero {
-                return Err(IpfError::StructuralZero { axis: 0, index: i });
+                return Err(IpfError::ZeroCellNonzeroFit { index: i });
             }
             weights.push(zero);
         } else {
@@ -80,7 +80,7 @@ mod tests {
         let original = DenseMatrix::from_shape_vec(vec![1, 2], vec![0.0, 3.0]).unwrap();
         let fitted = DenseMatrix::from_shape_vec(vec![1, 2], vec![1.0, 3.0]).unwrap();
         let result = cell_weights(&original, &fitted);
-        assert!(matches!(result, Err(IpfError::StructuralZero { .. })));
+        assert!(matches!(result, Err(IpfError::ZeroCellNonzeroFit { index: 0 })));
     }
 
     #[test]

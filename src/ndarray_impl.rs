@@ -121,9 +121,9 @@ mod tests {
 
         // axis 0 → column sums, axis 1 → row sums
         let constraints = ConstraintSet::new()
-            .add(0, vec![10.0, 20.0])
+            .add_complementary(0, vec![10.0, 20.0])
             .unwrap()
-            .add(1, vec![12.0, 18.0])
+            .add_complementary(1, vec![12.0, 18.0])
             .unwrap()
             .build()
             .unwrap();

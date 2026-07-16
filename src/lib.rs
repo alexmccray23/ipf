@@ -1,6 +1,7 @@
 mod convergence;
 mod engine;
 mod error;
+mod layout;
 mod marginals;
 mod types;
 mod utils;
@@ -120,8 +121,8 @@ mod serde_tests {
     #[test]
     fn test_validated_constraints_serialize_only() {
         let vc = ConstraintSet::new()
-            .add(0, vec![10.0, 20.0]).unwrap()
-            .add(1, vec![15.0, 15.0]).unwrap()
+            .add_complementary(0, vec![10.0, 20.0]).unwrap()
+            .add_complementary(1, vec![15.0, 15.0]).unwrap()
             .build().unwrap();
         let json = serde_json::to_string(&vc).unwrap();
         // Should serialize successfully

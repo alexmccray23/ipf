@@ -36,7 +36,7 @@ impl<T: Float> Default for ConvergenceConfig<T> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 /// Metric used to measure how close the current margins are to the targets.
 pub enum ConvergenceCriterion {
