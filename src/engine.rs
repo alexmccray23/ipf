@@ -107,7 +107,8 @@ impl<T: Float + Send + Sync> Default for IpfSolver<T> {
 
 impl<T: Float + Send + Sync> IpfSolver<T> {
     /// Create a solver with default convergence settings (max 1000 iterations,
-    /// tolerance 1e-10, `MaxAbsDiff` criterion).
+    /// tolerance 1e-10 relative to the constraint grand total, `MaxAbsDiff`
+    /// criterion). See [`ConvergenceConfig::tolerance`] for the exact scaling.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -148,11 +149,19 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
 
     /// Run IPF in-place on the given matrix.
     /// This is the primary entry point.
+    ///
+    /// # Errors
+    ///
+    /// Constraint/matrix mismatches ([`IpfError::AxisOutOfBounds`],
+    /// [`IpfError::ShapeMismatch`]) are detected before any cell is touched.
+    /// Errors raised during iteration ([`IpfError::StructuralZero`],
+    /// [`IpfError::Diverged`]) leave the matrix in a partially-scaled
+    /// intermediate state; keep a copy if you need to recover the seed.
     pub fn fit<M: IpfMatrix<Scalar = T>>(
         &self,
         matrix: &mut M,
         constraints: &ValidatedConstraints<T>,
-    ) -> Result<ConvergenceReport<T>, IpfError<T>> {
+    ) -> Result<ConvergenceReport<T>, IpfError> {
         let shape = matrix.shape().to_vec();
         let strides = Self::compute_strides(&shape);
 
@@ -177,6 +186,17 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             &self.config.criterion,
             diagnostics_enabled,
         );
+
+        // Margin-based criteria compare residuals against a threshold scaled
+        // by the constraint grand total, so `tolerance` is relative to the
+        // magnitude of the targets. `max(1)` keeps zero/small-total problems
+        // on an absolute scale. MaxRelativeChange is already scale-free.
+        let scale = constraints.grand_total().max(T::one());
+        let threshold = match self.config.criterion {
+            ConvergenceCriterion::MaxAbsDiff => self.config.tolerance * scale,
+            ConvergenceCriterion::SumSquaredDiff => self.config.tolerance * scale * scale,
+            ConvergenceCriterion::MaxRelativeChange => self.config.tolerance,
+        };
 
         let mut iterations = 0usize;
         let mut converged = false;
@@ -215,7 +235,14 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
                 history.push(residual);
             }
 
-            if residual <= self.config.tolerance {
+            // A NaN residual (NaN/Inf in cells or targets reaching the margin
+            // sums) can never recover; stop instead of spinning to
+            // max_iterations. `converged` stays false and the NaN residual is
+            // reported as-is.
+            if residual.is_nan() {
+                break;
+            }
+            if residual <= threshold {
                 converged = true;
                 break;
             }
@@ -248,7 +275,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         shape: &[usize],
         strides: &[usize],
         scratch: &mut ScratchBuffers<T>,
-    ) -> Result<(), IpfError<T>> {
+    ) -> Result<(), IpfError> {
         let axis = constraint.axis;
         let margin_len = constraint.targets.len();
 
@@ -474,6 +501,11 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         for b in buf.iter_mut() {
             *b = T::zero();
         }
+        // A zero-sized dimension anywhere means no cells (and block_size may
+        // be 0, which chunks() rejects); the zeroed margins are the answer.
+        if data.is_empty() {
+            return;
+        }
         for block in data.chunks(block_size) {
             for l in 0..levels {
                 let start = l * stride;
@@ -520,6 +552,11 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         let stride = strides[axis];
         let block_size = stride * levels;
 
+        // See compute_1d_marginal_flat: empty data means nothing to scale and
+        // possibly a zero block_size.
+        if data.is_empty() {
+            return;
+        }
         for block in data.chunks_mut(block_size) {
             for l in 0..levels {
                 let factor = factors[l];
@@ -641,6 +678,11 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             );
             for (&target, &cur) in c.targets.iter().zip(&scratch.margin_buf[..len]) {
                 let diff = (target - cur).abs();
+                // NaN would fail the `>` comparison and be silently dropped,
+                // letting a diverged fit report convergence.
+                if diff.is_nan() {
+                    return diff;
+                }
                 if diff > max_diff {
                     max_diff = diff;
                 }
@@ -694,6 +736,10 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             for (&cur, &old) in data[..total].iter().zip(&prev[..total]) {
                 let denom = old.abs().max(T::epsilon());
                 let rel = (cur - old).abs() / denom;
+                // NaN would fail the `>` comparison and be silently dropped.
+                if rel.is_nan() {
+                    return rel;
+                }
                 if rel > max_change {
                     max_change = rel;
                 }
@@ -706,6 +752,9 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
 
                 let denom = old.abs().max(T::epsilon());
                 let rel = (cur - old).abs() / denom;
+                if rel.is_nan() {
+                    return rel;
+                }
                 if rel > max_change {
                     max_change = rel;
                 }
@@ -718,12 +767,19 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
     // Helpers
     // -----------------------------------------------------------------------
 
-    /// Validate that a constraint's target length matches the matrix shape.
+    /// Validate that a constraint's axis is in bounds and its target length
+    /// matches the matrix shape.
     fn validate_constraint_shape(
         constraint: &MarginalConstraint<T>,
         shape: &[usize],
-    ) -> Result<(), IpfError<T>> {
+    ) -> Result<(), IpfError> {
         let axis = constraint.axis;
+        if axis >= shape.len() {
+            return Err(IpfError::AxisOutOfBounds {
+                axis,
+                ndim: shape.len(),
+            });
+        }
         let expected_len: usize = match constraint.kind {
             ConstraintKind::Complementary => shape
                 .iter()
@@ -770,7 +826,7 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         matrix: &M,
         shape: &[usize],
         index_buf: &mut [usize],
-    ) -> Result<(), IpfError<T>> {
+    ) -> Result<(), IpfError> {
         // Fast path: scan flat data directly.
         if let Some(data) = matrix.flat_data() {
             for (flat, &val) in data.iter().enumerate() {
@@ -814,7 +870,7 @@ pub fn ipf_2d<T: Float + Send + Sync>(
     matrix: &mut DenseMatrix<T>,
     row_targets: &[T],
     col_targets: &[T],
-) -> Result<ConvergenceReport<T>, IpfError<T>> {
+) -> Result<ConvergenceReport<T>, IpfError> {
     let constraints = ConstraintSet::new()
         .add(1, row_targets.to_vec())?
         .add(0, col_targets.to_vec())?
@@ -829,7 +885,7 @@ pub fn ipf_2d_flat<T: Float + Send + Sync>(
     ncols: usize,
     row_targets: &[T],
     col_targets: &[T],
-) -> Result<(Vec<T>, ConvergenceReport<T>), IpfError<T>> {
+) -> Result<(Vec<T>, ConvergenceReport<T>), IpfError> {
     let mut matrix =
         DenseMatrix::from_shape_vec(vec![nrows, ncols], data.to_vec()).map_err(|_| {
             IpfError::ShapeMismatch {
@@ -1124,6 +1180,191 @@ mod tests {
                 got: 2
             })
         ));
+    }
+
+    #[test]
+    fn test_fit_axis_out_of_bounds_1d() {
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2], vec![1.0; 4]).unwrap();
+        let constraints = ConstraintSet::new()
+            .add_1d(5, vec![1.0, 1.0])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let result = IpfSolver::new().fit(&mut matrix, &constraints);
+        assert!(matches!(
+            result,
+            Err(IpfError::AxisOutOfBounds { axis: 5, ndim: 2 })
+        ));
+    }
+
+    #[test]
+    fn test_fit_axis_out_of_bounds_complementary() {
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 2], vec![1.0; 4]).unwrap();
+        let constraints = ConstraintSet::new()
+            .add(7, vec![1.0; 4])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let result = IpfSolver::new().fit(&mut matrix, &constraints);
+        assert!(matches!(
+            result,
+            Err(IpfError::AxisOutOfBounds { axis: 7, ndim: 2 })
+        ));
+    }
+
+    #[test]
+    fn test_fit_nan_seed_does_not_report_convergence() {
+        // A NaN in the seed poisons the margins; the fit must not claim
+        // convergence, and must stop early rather than spin to max_iterations.
+        let mut matrix =
+            DenseMatrix::from_shape_vec(vec![2, 2], vec![f64::NAN, 1.0, 1.0, 1.0]).unwrap();
+        let constraints = ConstraintSet::new()
+            .add(0, vec![10.0, 20.0])
+            .unwrap()
+            .add(1, vec![12.0, 18.0])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let report = IpfSolver::new().fit(&mut matrix, &constraints).unwrap();
+        assert!(!report.converged);
+        assert!(report.final_residual.is_nan());
+        assert_eq!(report.iterations, 1);
+    }
+
+    #[test]
+    fn test_fit_nan_seed_max_relative_change() {
+        let config = ConvergenceConfig {
+            max_iterations: 1000,
+            tolerance: 1e-10,
+            criterion: ConvergenceCriterion::MaxRelativeChange,
+        };
+        let mut matrix =
+            DenseMatrix::from_shape_vec(vec![2, 2], vec![f64::NAN, 1.0, 1.0, 1.0]).unwrap();
+        let constraints = ConstraintSet::new()
+            .add(0, vec![10.0, 20.0])
+            .unwrap()
+            .add(1, vec![12.0, 18.0])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let report = IpfSolver::with_config(config)
+            .fit(&mut matrix, &constraints)
+            .unwrap();
+        assert!(!report.converged);
+        assert!(report.final_residual.is_nan());
+    }
+
+    #[test]
+    fn test_fit_population_scale_converges() {
+        // Targets summing to 2e8: an absolute tolerance of 1e-10 is below f64
+        // resolution at this magnitude, so convergence must be judged relative
+        // to the grand total.
+        let n = 50usize;
+        let seed: Vec<f64> = (0..n * n).map(|i| 1.0 + (i % 17) as f64).collect();
+        let mut matrix = DenseMatrix::from_shape_vec(vec![n, n], seed).unwrap();
+
+        let total = 2.0e8;
+        let row_targets = vec![total / n as f64; n];
+        let mut col_targets = vec![total / n as f64 * 0.9; n - 1];
+        let partial: f64 = col_targets.iter().sum();
+        col_targets.push(total - partial);
+
+        let constraints = ConstraintSet::new()
+            .add(1, row_targets)
+            .unwrap()
+            .add(0, col_targets)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let report = IpfSolver::new().fit(&mut matrix, &constraints).unwrap();
+        assert!(
+            report.converged,
+            "population-scale fit did not converge: residual {:e} after {} iterations",
+            report.final_residual, report.iterations
+        );
+        // The relative threshold must still demand real accuracy: 1e-10 * 2e8
+        // allows at most 0.02 absolute margin error.
+        assert!(report.final_residual <= 1e-10 * total);
+    }
+
+    #[test]
+    fn test_fit_population_scale_sum_squared() {
+        let config = ConvergenceConfig {
+            max_iterations: 1000,
+            tolerance: 1e-20,
+            criterion: ConvergenceCriterion::SumSquaredDiff,
+        };
+        let n = 20usize;
+        let seed: Vec<f64> = (0..n * n).map(|i| 1.0 + (i % 7) as f64).collect();
+        let mut matrix = DenseMatrix::from_shape_vec(vec![n, n], seed).unwrap();
+
+        let total = 1.0e8;
+        let row_targets = vec![total / n as f64; n];
+        let col_targets = vec![total / n as f64; n];
+
+        let constraints = ConstraintSet::new()
+            .add(1, row_targets)
+            .unwrap()
+            .add(0, col_targets)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let report = IpfSolver::with_config(config)
+            .fit(&mut matrix, &constraints)
+            .unwrap();
+        assert!(report.converged);
+    }
+
+    #[test]
+    fn test_fit_zero_sized_dimension_1d() {
+        // Shape [2, 0]: no cells. Zero targets are trivially satisfied.
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 0], vec![]).unwrap();
+        let constraints = ConstraintSet::new()
+            .add_1d(0, vec![0.0, 0.0])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let report = IpfSolver::new().fit(&mut matrix, &constraints).unwrap();
+        assert!(report.converged);
+    }
+
+    #[test]
+    fn test_fit_zero_sized_dimension_nonzero_target() {
+        // No cells but a nonzero target: structurally infeasible, not a panic.
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 0], vec![]).unwrap();
+        let constraints = ConstraintSet::new()
+            .add_1d(0, vec![5.0, 5.0])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let result = IpfSolver::new().fit(&mut matrix, &constraints);
+        assert!(matches!(
+            result,
+            Err(IpfError::StructuralZero { axis: 0, index: 0 })
+        ));
+    }
+
+    #[test]
+    fn test_fit_zero_sized_dimension_complementary() {
+        // Complementary margin over axis 1 has 2 entries (product of the
+        // other dims), all zero since there are no cells.
+        let mut matrix = DenseMatrix::from_shape_vec(vec![2, 0], vec![]).unwrap();
+        let constraints = ConstraintSet::new()
+            .add(1, vec![0.0, 0.0])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let report = IpfSolver::new().fit(&mut matrix, &constraints).unwrap();
+        assert!(report.converged);
     }
 
     #[test]

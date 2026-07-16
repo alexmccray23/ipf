@@ -127,6 +127,14 @@ Margins follow NumPy semantics -- "sum along axis" collapses that axis:
 - `SumSquaredDiff` -- sum of squared differences between observed and target margins.
 - `MaxRelativeChange` -- largest relative cell change between iterations (requires snapshotting).
 
+For the margin-based criteria (`MaxAbsDiff`, `SumSquaredDiff`), `tolerance` is
+interpreted **relative to the constraint grand total** `G` (clamped to at least 1):
+`MaxAbsDiff` converges when `max |target - observed| <= tolerance * G`, and
+`SumSquaredDiff` when the sum of squares is `<= tolerance * G^2`. This keeps the
+default tolerance (1e-10) meaningful at any target scale -- an absolute 1e-10
+would be below f64 resolution for population-scale margins and could never be
+met. `MaxRelativeChange` is already scale-free and uses `tolerance` directly.
+
 ## Numerical details
 
 - **Structural zeros**: a zero cell in the seed stays zero throughout fitting. A
@@ -135,6 +143,12 @@ Margins follow NumPy semantics -- "sum along axis" collapses that axis:
 - **Denormal protection**: a configurable `min_margin` threshold (default:
   `epsilon * 1e3`) prevents near-zero margins from producing extreme scaling
   factors.
+- **Non-finite guards**: NaN or infinite targets are rejected at constraint
+  construction (`IpfError::NonFiniteTarget`), and a NaN appearing in the seed
+  or during fitting stops iteration immediately with `converged: false` and a
+  NaN `final_residual` rather than reporting spurious convergence.
+- **Axis validation**: a constraint whose axis is out of bounds for the matrix
+  is reported as `IpfError::AxisOutOfBounds` instead of panicking.
 - **Zero-allocation hot loop**: all scratch buffers are pre-allocated before
   iteration begins.
 

@@ -16,7 +16,7 @@ use crate::types::{DenseMatrix, IpfMatrix};
 pub fn cell_weights<T: Float + Send + Sync>(
     original: &DenseMatrix<T>,
     fitted: &DenseMatrix<T>,
-) -> Result<DenseMatrix<T>, IpfError<T>> {
+) -> Result<DenseMatrix<T>, IpfError> {
     if original.shape() != fitted.shape() {
         return Err(IpfError::MatrixShapeMismatch {
             expected: original.shape().to_vec(),

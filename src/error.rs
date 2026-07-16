@@ -1,23 +1,21 @@
-use num_traits::Float;
+use std::fmt;
 
-use crate::convergence::ConvergenceReport;
-
-#[derive(Debug)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(bound = "T: serde::Serialize + serde::de::DeserializeOwned")
-)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 /// Errors that can occur during constraint validation or IPF solving.
-pub enum IpfError<T: Float = f64> {
+pub enum IpfError {
     /// Marginal grand totals are inconsistent across axes.
     InconsistentMarginals { axis_a: usize, axis_b: usize, diff: f64 },
     /// A target marginal contains a negative value.
     NegativeTarget { axis: usize, index: usize },
+    /// A target marginal contains a non-finite value (NaN or infinity).
+    NonFiniteTarget { axis: usize, index: usize },
+    /// A constraint's axis is out of bounds for the matrix dimensionality.
+    AxisOutOfBounds { axis: usize, ndim: usize },
+    /// Two constraints of the same kind target the same axis.
+    DuplicateAxis { axis: usize },
     /// Shape mismatch between matrix and constraint.
     ShapeMismatch { axis: usize, expected: usize, got: usize },
-    /// Solver did not converge within `max_iterations`.
-    NotConverged(ConvergenceReport<T>),
     /// A zero row/column in the seed has a nonzero target (structurally infeasible)
     StructuralZero { axis: usize, index: usize },
     /// Numerical divergence detected (NaN or Inf in cells)
@@ -25,3 +23,50 @@ pub enum IpfError<T: Float = f64> {
     /// Matrices have different shapes (e.g. in `cell_weights`).
     MatrixShapeMismatch { expected: Vec<usize>, got: Vec<usize> },
 }
+
+impl fmt::Display for IpfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InconsistentMarginals {
+                axis_a,
+                axis_b,
+                diff,
+            } => write!(
+                f,
+                "inconsistent marginal grand totals: axes {axis_a} and {axis_b} differ by {diff}"
+            ),
+            Self::NegativeTarget { axis, index } => {
+                write!(f, "negative target at axis {axis}, index {index}")
+            }
+            Self::NonFiniteTarget { axis, index } => {
+                write!(f, "non-finite target at axis {axis}, index {index}")
+            }
+            Self::AxisOutOfBounds { axis, ndim } => {
+                write!(f, "constraint axis {axis} out of bounds for {ndim}-dimensional matrix")
+            }
+            Self::DuplicateAxis { axis } => {
+                write!(f, "multiple constraints of the same kind target axis {axis}")
+            }
+            Self::ShapeMismatch {
+                axis,
+                expected,
+                got,
+            } => write!(
+                f,
+                "constraint on axis {axis} has {got} targets, expected {expected}"
+            ),
+            Self::StructuralZero { axis, index } => write!(
+                f,
+                "structural zero: margin at axis {axis}, index {index} is zero but its target is nonzero"
+            ),
+            Self::Diverged { indices } => {
+                write!(f, "numerical divergence (NaN or Inf) at cell {indices:?}")
+            }
+            Self::MatrixShapeMismatch { expected, got } => {
+                write!(f, "matrix shape mismatch: expected {expected:?}, got {got:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for IpfError {}

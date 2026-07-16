@@ -29,12 +29,24 @@ mod root_import_tests {
         fn _assert_types_exist() {
             fn _ipf_solver(_: IpfSolver<f64>) {}
             fn _ipf_matrix<M: IpfMatrix<Scalar = f64>>(_: &M) {}
-            fn _ipf_error(_: IpfError<f64>) {}
+            fn _ipf_error(_: IpfError) {}
             fn _convergence_report(_: ConvergenceReport<f64>) {}
             fn _convergence_criterion(_: ConvergenceCriterion) {}
             fn _marginal_constraint(_: MarginalConstraint<f64>) {}
             fn _validated_constraints(_: ValidatedConstraints<f64>) {}
         }
+    }
+
+    /// `IpfError` works with `?` into boxed errors and formats readably.
+    #[test]
+    fn test_ipf_error_is_std_error() {
+        fn fails() -> Result<(), Box<dyn std::error::Error>> {
+            Err(IpfError::AxisOutOfBounds { axis: 5, ndim: 2 })?
+        }
+        let err = fails().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("axis 5"), "unexpected message: {msg}");
+        assert!(msg.contains("2-dimensional"), "unexpected message: {msg}");
     }
 }
 
@@ -49,6 +61,24 @@ mod serde_tests {
         let m2: DenseMatrix<f64> = serde_json::from_str(&json).unwrap();
         assert_eq!(m.flat_data().unwrap(), m2.flat_data().unwrap());
         assert_eq!(m.shape(), m2.shape());
+    }
+
+    #[test]
+    fn test_dense_matrix_rejects_shape_data_mismatch() {
+        // 4 data cells but shape says 2x3: must be rejected, not produce a
+        // matrix that panics on access.
+        let json = r#"{"shape":[2,3],"data":[1.0,2.0,3.0,4.0]}"#;
+        let result: Result<DenseMatrix<f64>, _> = serde_json::from_str(json);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_dense_matrix_ignores_legacy_strides_field() {
+        // Payloads from versions that serialized strides still deserialize;
+        // corrupt stride values are irrelevant because strides are recomputed.
+        let json = r#"{"data":[1.0,2.0,3.0,4.0],"shape":[2,2],"strides":[100,1]}"#;
+        let m: DenseMatrix<f64> = serde_json::from_str(json).unwrap();
+        assert_eq!(m.get(&[1, 1]), 4.0);
     }
 
     #[test]
@@ -81,9 +111,9 @@ mod serde_tests {
 
     #[test]
     fn test_ipf_error_round_trip() {
-        let err: IpfError<f64> = IpfError::StructuralZero { axis: 0, index: 3 };
+        let err: IpfError = IpfError::StructuralZero { axis: 0, index: 3 };
         let json = serde_json::to_string(&err).unwrap();
-        let err2: IpfError<f64> = serde_json::from_str(&json).unwrap();
+        let err2: IpfError = serde_json::from_str(&json).unwrap();
         assert!(matches!(err2, IpfError::StructuralZero { axis: 0, index: 3 }));
     }
 

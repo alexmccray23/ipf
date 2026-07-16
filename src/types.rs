@@ -72,11 +72,6 @@ pub trait IpfMatrix: Clone + Send + Sync {
     }
 }
 
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(bound = "T: serde::Serialize + serde::de::DeserializeOwned")
-)]
 /// Row-major dense matrix backed by a flat `Vec<T>` with precomputed strides.
 ///
 /// Supports arbitrary dimensionality (1-D, 2-D, N-D) and provides optimized
@@ -85,6 +80,46 @@ pub struct DenseMatrix<T: Float> {
     data: Vec<T>,
     shape: Vec<usize>,
     strides: Vec<usize>, // precomputed for fast indexing
+}
+
+/// Serde support that preserves the `DenseMatrix` invariants: only `shape` and
+/// `data` cross the wire (strides are derived), and deserialization goes
+/// through [`DenseMatrix::from_shape_vec`] so a corrupt or hand-edited payload
+/// with a mismatched shape is rejected instead of producing a matrix that
+/// panics on access. A derived impl would accept arbitrary field values.
+#[cfg(feature = "serde")]
+mod dense_matrix_serde {
+    use super::DenseMatrix;
+    use num_traits::Float;
+
+    #[derive(serde::Serialize)]
+    struct Borrowed<'a, T> {
+        shape: &'a [usize],
+        data: &'a [T],
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Owned<T> {
+        shape: Vec<usize>,
+        data: Vec<T>,
+    }
+
+    impl<T: Float + serde::Serialize> serde::Serialize for DenseMatrix<T> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            Borrowed {
+                shape: &self.shape,
+                data: &self.data,
+            }
+            .serialize(serializer)
+        }
+    }
+
+    impl<'de, T: Float + serde::Deserialize<'de>> serde::Deserialize<'de> for DenseMatrix<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let Owned { shape, data } = Owned::deserialize(deserializer)?;
+            Self::from_shape_vec(shape, data).map_err(serde::de::Error::custom)
+        }
+    }
 }
 
 impl<T: Float> DenseMatrix<T> {
@@ -285,6 +320,12 @@ impl<T: Float + Send + Sync> IpfMatrix for DenseMatrix<T> {
         // Initialize buffer to zero.
         for val in buf.iter_mut() {
             *val = T::zero();
+        }
+
+        // Empty data (some dimension is zero-sized) means every margin sum is
+        // zero, and the 2D fast path below would call chunks(0).
+        if self.data.is_empty() {
+            return;
         }
 
         // 1D special case: sum all elements into buf[0].

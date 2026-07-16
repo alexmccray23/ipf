@@ -45,6 +45,19 @@ impl<T: Float> Default for ConstraintSet<T> {
     }
 }
 
+/// Validate that every target is finite and non-negative.
+fn validate_targets<T: Float>(axis: usize, targets: &[T]) -> Result<(), IpfError> {
+    for (index, &target) in targets.iter().enumerate() {
+        if !target.is_finite() {
+            return Err(IpfError::NonFiniteTarget { axis, index });
+        }
+        if target < T::zero() {
+            return Err(IpfError::NegativeTarget { axis, index });
+        }
+    }
+    Ok(())
+}
+
 impl<T: Float> ConstraintSet<T> {
     /// Create an empty constraint set with no marginal constraints.
     #[must_use]
@@ -58,15 +71,8 @@ impl<T: Float> ConstraintSet<T> {
     /// `targets` has one entry per cell in the sub-array formed by removing
     /// `axis` from the shape (e.g. for a 3x4 matrix, `add(0, ...)` expects 4
     /// column-sum targets, `add(1, ...)` expects 3 row-sum targets).
-    pub fn add(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError<T>> {
-        // Validate: no negative targets
-        for (index, &target) in targets.iter().enumerate() {
-            if target < T::zero() {
-                return Err(IpfError::NegativeTarget { axis, index });
-            }
-        }
-
-        // Add the constraint
+    pub fn add(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError> {
+        validate_targets(axis, &targets)?;
         self.constraints.push(MarginalConstraint {
             axis,
             targets,
@@ -81,12 +87,8 @@ impl<T: Float> ConstraintSet<T> {
     /// Unlike [`add`](Self::add), the target vector has one entry per level of
     /// `axis` (i.e. `targets.len() == shape[axis]`), not one entry per cell in
     /// the complementary sub-array.
-    pub fn add_1d(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError<T>> {
-        for (index, &target) in targets.iter().enumerate() {
-            if target < T::zero() {
-                return Err(IpfError::NegativeTarget { axis, index });
-            }
-        }
+    pub fn add_1d(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError> {
+        validate_targets(axis, &targets)?;
         self.constraints.push(MarginalConstraint {
             axis,
             targets,
@@ -95,19 +97,32 @@ impl<T: Float> ConstraintSet<T> {
         Ok(self)
     }
     /// Build `ValidatedConstraints` with default tolerance (1e-10).
-    pub fn build(self) -> Result<ValidatedConstraints<T>, IpfError<T>> {
+    pub fn build(self) -> Result<ValidatedConstraints<T>, IpfError> {
         let default_tolerance = T::from(1e-10).unwrap();
         self.build_with_tolerance(default_tolerance)
     }
 
     /// Build `ValidatedConstraints` with a custom tolerance for grand total validation.
-    pub fn build_with_tolerance(self, tolerance: T) -> Result<ValidatedConstraints<T>, IpfError<T>> {
+    pub fn build_with_tolerance(self, tolerance: T) -> Result<ValidatedConstraints<T>, IpfError> {
         // Handle empty constraint set
         if self.constraints.is_empty() {
             return Ok(ValidatedConstraints {
                 constraints: Vec::new(),
                 grand_total: T::zero(),
             });
+        }
+
+        // Reject two constraints of the same kind on the same axis: the second
+        // would silently undo the first each iteration and the fit could never
+        // converge. (A Complementary and a OneDimensional constraint on the
+        // same axis constrain different sums and may coexist.)
+        for (i, c) in self.constraints.iter().enumerate() {
+            if self.constraints[..i]
+                .iter()
+                .any(|prev| prev.axis == c.axis && prev.kind == c.kind)
+            {
+                return Err(IpfError::DuplicateAxis { axis: c.axis });
+            }
         }
 
         // Compute grand total from first constraint
@@ -199,6 +214,68 @@ mod tests {
             }
             _ => panic!("Expected NegativeTarget error"),
         }
+    }
+
+    #[test]
+    fn test_add_constraint_with_nan_target() {
+        let result = ConstraintSet::<f64>::new().add(0, vec![10.0, f64::NAN, 30.0]);
+        assert!(matches!(
+            result,
+            Err(IpfError::NonFiniteTarget { axis: 0, index: 1 })
+        ));
+    }
+
+    #[test]
+    fn test_add_constraint_with_infinite_target() {
+        let result = ConstraintSet::<f64>::new().add(1, vec![10.0, f64::INFINITY]);
+        assert!(matches!(
+            result,
+            Err(IpfError::NonFiniteTarget { axis: 1, index: 1 })
+        ));
+    }
+
+    #[test]
+    fn test_add_1d_constraint_with_nan_target() {
+        let result = ConstraintSet::<f64>::new().add_1d(0, vec![f64::NAN]);
+        assert!(matches!(
+            result,
+            Err(IpfError::NonFiniteTarget { axis: 0, index: 0 })
+        ));
+    }
+
+    #[test]
+    fn test_duplicate_axis_same_kind_rejected() {
+        let result = ConstraintSet::<f64>::new()
+            .add(0, vec![10.0, 20.0])
+            .unwrap()
+            .add(0, vec![20.0, 10.0])
+            .unwrap()
+            .build();
+        assert!(matches!(result, Err(IpfError::DuplicateAxis { axis: 0 })));
+    }
+
+    #[test]
+    fn test_duplicate_axis_1d_rejected() {
+        let result = ConstraintSet::<f64>::new()
+            .add_1d(1, vec![10.0, 20.0])
+            .unwrap()
+            .add_1d(1, vec![10.0, 20.0])
+            .unwrap()
+            .build();
+        assert!(matches!(result, Err(IpfError::DuplicateAxis { axis: 1 })));
+    }
+
+    #[test]
+    fn test_same_axis_different_kinds_allowed() {
+        // Complementary and 1-D constraints on the same axis constrain
+        // different sums; both may be present.
+        let result = ConstraintSet::<f64>::new()
+            .add(0, vec![15.0, 15.0])
+            .unwrap()
+            .add_1d(0, vec![10.0, 20.0])
+            .unwrap()
+            .build();
+        assert!(result.is_ok());
     }
 
     #[test]

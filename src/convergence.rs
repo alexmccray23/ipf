@@ -9,6 +9,19 @@ use num_traits::Float;
 /// Configuration for the IPF solver's stopping criteria.
 pub struct ConvergenceConfig<T: Float> {
     pub max_iterations: usize, // default: 1000
+    /// Convergence tolerance, interpreted relative to the constraint grand
+    /// total `G` (clamped to at least 1) for the margin-based criteria:
+    ///
+    /// - [`MaxAbsDiff`](ConvergenceCriterion::MaxAbsDiff): converges when
+    ///   `max |target - observed| <= tolerance * G`
+    /// - [`SumSquaredDiff`](ConvergenceCriterion::SumSquaredDiff): converges
+    ///   when `sum((target - observed)^2) <= tolerance * G^2`
+    /// - [`MaxRelativeChange`](ConvergenceCriterion::MaxRelativeChange): used
+    ///   directly (the metric is already scale-free)
+    ///
+    /// This keeps the default (1e-10) meaningful whether targets sum to 30 or
+    /// to hundreds of millions; a purely absolute tolerance of 1e-10 is below
+    /// f64 resolution for population-scale margins and could never be met.
     pub tolerance: T,
     pub criterion: ConvergenceCriterion,
 }
