@@ -118,6 +118,11 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
     /// Create a solver with default convergence settings (max 1000 iterations,
     /// tolerance 1e-10 relative to the constraint grand total, `MaxAbsDiff`
     /// criterion). See [`ConvergenceConfig::tolerance`] for the exact scaling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `T` cannot represent `1e3` for the default `min_margin`
+    /// threshold (never the case for `f32`/`f64`).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -128,6 +133,11 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         }
     }
     /// Create a solver with a custom [`ConvergenceConfig`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `T` cannot represent `1e3` for the default `min_margin`
+    /// threshold (never the case for `f32`/`f64`).
     pub fn with_config(config: ConvergenceConfig<T>) -> Self {
         Self {
             config,
@@ -173,6 +183,13 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
     /// Errors raised during iteration ([`IpfError::StructuralZero`],
     /// [`IpfError::Diverged`]) leave the matrix in a partially-scaled
     /// intermediate state; keep a copy if you need to recover the seed.
+    ///
+    /// # Panics
+    ///
+    /// May panic if the `IpfMatrix` implementation is inconsistent — e.g.
+    /// `flat_data()` returning a slice whose length disagrees with
+    /// `shape()`. Never panics for `DenseMatrix` or the built-in `ndarray`
+    /// implementation.
     pub fn fit<M: IpfMatrix<Scalar = T>>(
         &self,
         matrix: &mut M,
@@ -286,6 +303,12 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
     /// `MaxRelativeChange` compares successive iterations and has no meaning
     /// for a single snapshot, so this method falls back to `MaxAbsDiff` in
     /// that case.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpfError::AxisOutOfBounds`] or [`IpfError::ShapeMismatch`]
+    /// if the constraints don't match the matrix. The matrix is never
+    /// modified.
     pub fn evaluate<M: IpfMatrix<Scalar = T>>(
         &self,
         matrix: &M,
@@ -373,33 +396,11 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
         }
 
         // Step 2: Compute scaling factors in bulk, checking for structural zeros.
-        // The zero threshold is relative to the constraint's mean target
-        // (clamped to >= 1) so it stays meaningful at any target magnitude;
-        // targets are validated non-negative, so a plain sum gives the mean.
-        let min_margin = if margin_len == 0 {
-            self.min_margin
-        } else {
-            let target_sum = constraint
-                .targets
-                .iter()
-                .fold(T::zero(), |acc, &t| acc + t);
-            let mean_target = target_sum / T::from(margin_len).unwrap();
-            self.min_margin * mean_target.max(T::one())
-        };
-        for i in 0..margin_len {
-            let target = constraint.targets[i];
-            let current = scratch.margin_buf[i];
-
-            if current.abs() < min_margin {
-                if target.abs() >= min_margin {
-                    return Err(IpfError::StructuralZero { axis, index: i });
-                }
-                // Both effectively zero — factor is irrelevant, set to 1 to avoid 0/0.
-                scratch.factor_buf[i] = T::one();
-            } else {
-                scratch.factor_buf[i] = target / current;
-            }
-        }
+        self.compute_factors(
+            constraint,
+            &scratch.margin_buf[..margin_len],
+            &mut scratch.factor_buf[..margin_len],
+        )?;
 
         // Step 3: Apply factors.
         match constraint.kind {
@@ -459,6 +460,51 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
             }
         }
 
+        Ok(())
+    }
+
+    /// Compute per-margin scaling factors (`target / current`), detecting
+    /// structural zeros.
+    ///
+    /// The zero threshold is relative to the constraint's mean target
+    /// (clamped to >= 1) so it stays meaningful at any target magnitude;
+    /// targets are validated non-negative, so a plain sum gives the mean.
+    fn compute_factors(
+        &self,
+        constraint: &MarginalConstraint<T>,
+        margins: &[T],
+        factors: &mut [T],
+    ) -> Result<(), IpfError> {
+        let margin_len = constraint.targets.len();
+        let min_margin = if margin_len == 0 {
+            self.min_margin
+        } else {
+            let target_sum = constraint
+                .targets
+                .iter()
+                .fold(T::zero(), |acc, &t| acc + t);
+            let mean_target = target_sum / T::from(margin_len).unwrap();
+            self.min_margin * mean_target.max(T::one())
+        };
+
+        for (i, (factor, (&target, &current))) in factors
+            .iter_mut()
+            .zip(constraint.targets.iter().zip(margins))
+            .enumerate()
+        {
+            if current.abs() < min_margin {
+                if target.abs() >= min_margin {
+                    return Err(IpfError::StructuralZero {
+                        axis: constraint.axis,
+                        index: i,
+                    });
+                }
+                // Both effectively zero — factor is irrelevant, set to 1 to avoid 0/0.
+                *factor = T::one();
+            } else {
+                *factor = target / current;
+            }
+        }
         Ok(())
     }
 
@@ -973,6 +1019,13 @@ impl<T: Float + Send + Sync> IpfSolver<T> {
 ///
 /// Row targets correspond to axis 1 (row sums), column targets to axis 0
 /// (column sums). The matrix is modified in-place.
+///
+/// # Errors
+///
+/// Returns a constraint-validation error ([`IpfError::NonFiniteTarget`],
+/// [`IpfError::NegativeTarget`], [`IpfError::InconsistentMarginals`],
+/// [`IpfError::ShapeMismatch`]) for bad targets, or a solver error such as
+/// [`IpfError::StructuralZero`]; see [`IpfSolver::fit`].
 pub fn ipf_2d<T: Float + Send + Sync>(
     matrix: &mut DenseMatrix<T>,
     row_targets: &[T],
@@ -986,6 +1039,11 @@ pub fn ipf_2d<T: Float + Send + Sync>(
 }
 
 /// Same, but accepts a flat slice + dimensions and returns the fitted flat Vec.
+///
+/// # Errors
+///
+/// Returns [`IpfError::DataShapeMismatch`] if `data.len() != nrows * ncols`,
+/// or any error [`ipf_2d`] can return.
 pub fn ipf_2d_flat<T: Float + Send + Sync>(
     data: &[T],
     nrows: usize,
@@ -995,8 +1053,7 @@ pub fn ipf_2d_flat<T: Float + Send + Sync>(
 ) -> Result<(Vec<T>, ConvergenceReport<T>), IpfError> {
     let mut matrix = DenseMatrix::from_shape_vec(vec![nrows, ncols], data.to_vec())?;
     let report = ipf_2d(&mut matrix, row_targets, col_targets)?;
-    let fitted = matrix.flat_data().unwrap().to_vec();
-    Ok((fitted, report))
+    Ok((matrix.into_raw_vec(), report))
 }
 
 #[cfg(test)]

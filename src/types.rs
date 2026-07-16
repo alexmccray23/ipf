@@ -83,6 +83,8 @@ pub trait IpfMatrix: Send + Sync {
 ///
 /// Supports arbitrary dimensionality (1-D, 2-D, N-D) and provides optimized
 /// fast paths for 2-D margin computation and axis scaling.
+// A derived `Eq` bound could never be satisfied by float scalars.
+#[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct DenseMatrix<T: Float> {
     data: Vec<T>,
@@ -204,6 +206,12 @@ impl<T: Float> DenseMatrix<T> {
             shape,
             strides,
         }
+    }
+
+    /// Consume the matrix, returning its flat row-major data.
+    #[must_use]
+    pub fn into_raw_vec(self) -> Vec<T> {
+        self.data
     }
 
     /// Compute flat index from multi-dimensional indices.

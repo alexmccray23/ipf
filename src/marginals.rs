@@ -77,6 +77,11 @@ impl<T: Float> ConstraintSet<T> {
     /// `axis` names the dimension the targets belong to; here, it names the
     /// dimension being summed away. In 2-D, `add_complementary(0, t)` and
     /// `add_1d(1, t)` describe the same constraint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpfError::NonFiniteTarget`] if a target is NaN or infinite,
+    /// or [`IpfError::NegativeTarget`] if a target is negative.
     pub fn add_complementary(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError> {
         validate_targets(axis, &targets)?;
         self.constraints.push(MarginalConstraint {
@@ -88,6 +93,10 @@ impl<T: Float> ConstraintSet<T> {
     }
 
     /// Deprecated alias for [`add_complementary`](Self::add_complementary).
+    ///
+    /// # Errors
+    ///
+    /// See [`add_complementary`](Self::add_complementary).
     #[deprecated(
         since = "0.2.0",
         note = "renamed to `add_complementary`; for one-target-per-level raking constraints use `add_1d`"
@@ -103,6 +112,11 @@ impl<T: Float> ConstraintSet<T> {
     /// vector has one entry per level of `axis` (i.e.
     /// `targets.len() == shape[axis]`), not one entry per cell in the
     /// complementary sub-array. This is the classical survey-raking form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpfError::NonFiniteTarget`] if a target is NaN or infinite,
+    /// or [`IpfError::NegativeTarget`] if a target is negative.
     pub fn add_1d(mut self, axis: usize, targets: Vec<T>) -> Result<Self, IpfError> {
         validate_targets(axis, &targets)?;
         self.constraints.push(MarginalConstraint {
@@ -113,12 +127,32 @@ impl<T: Float> ConstraintSet<T> {
         Ok(self)
     }
     /// Build `ValidatedConstraints` with default tolerance (1e-10).
+    ///
+    /// # Errors
+    ///
+    /// See [`build_with_tolerance`](Self::build_with_tolerance).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `T` cannot represent the default tolerance `1e-10`
+    /// (never the case for `f32`/`f64`).
     pub fn build(self) -> Result<ValidatedConstraints<T>, IpfError> {
         let default_tolerance = T::from(1e-10).unwrap();
         self.build_with_tolerance(default_tolerance)
     }
 
     /// Build `ValidatedConstraints` with a custom tolerance for grand total validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpfError::DuplicateAxis`] if two constraints of the same
+    /// kind target the same axis, or [`IpfError::InconsistentMarginals`] if
+    /// the constraints' grand totals differ by more than `tolerance`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a grand-total difference in `T` cannot be converted to
+    /// `f64` for error reporting (never the case for `f32`/`f64`).
     pub fn build_with_tolerance(self, tolerance: T) -> Result<ValidatedConstraints<T>, IpfError> {
         // Handle empty constraint set
         if self.constraints.is_empty() {

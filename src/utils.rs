@@ -13,6 +13,15 @@ use crate::types::{DenseMatrix, IpfMatrix};
 /// - Both zero → weight 0.0 (structural zero, no records to weight)
 /// - Original > 0, fitted 0 → weight 0.0 (scale to nothing)
 /// - Original 0, fitted > 0 → [`IpfError::ZeroCellNonzeroFit`] (IPF invariant violation)
+///
+/// # Errors
+///
+/// Returns [`IpfError::MatrixShapeMismatch`] if the two matrices have
+/// different shapes, or [`IpfError::ZeroCellNonzeroFit`] as described above.
+///
+/// # Panics
+///
+/// Never in practice: `DenseMatrix` always exposes its flat backing data.
 pub fn cell_weights<T: Float + Send + Sync>(
     original: &DenseMatrix<T>,
     fitted: &DenseMatrix<T>,
@@ -40,8 +49,8 @@ pub fn cell_weights<T: Float + Send + Sync>(
         }
     }
 
-    Ok(DenseMatrix::from_shape_vec(original.shape().to_vec(), weights)
-        .expect("shape already validated"))
+    // Cannot fail: the weights vector was built to the validated shape.
+    DenseMatrix::from_shape_vec(original.shape().to_vec(), weights)
 }
 
 #[cfg(test)]
