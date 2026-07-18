@@ -1,10 +1,13 @@
 [package]
 name = "ipf"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 description = "Rust implementation of the iterative proportional fitting algorithm"
 readme = "README.md"
+repository = "https://github.com/alexmccray23/ipf"
+keywords = ["survey", "raking", "weighting", "ipf", "statistics"]
+categories = ["science", "mathematics", "algorithms"]
 
 [features]
 default = []
