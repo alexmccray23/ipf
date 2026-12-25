@@ -1,6 +1,6 @@
 [package]
 name = "ipf"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Rust implementation of the iterative proportional fitting algorithm"
@@ -14,12 +14,10 @@ default = []
 serde = ["dep:serde"]
 diagnostics = []
 ndarray = ["dep:ndarray"]
-rayon = ["dep:rayon"]
 
 [dependencies]
 ndarray = { version = "0.17", optional = true }
 num-traits = "0.2.19"
-rayon = { version = "1.10", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]

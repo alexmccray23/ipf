@@ -9,14 +9,16 @@ use crate::layout;
 /// them with [`IpfSolver::fit`](crate::IpfSolver::fit). A built-in
 /// [`DenseMatrix`] implementation is provided for row-major flat `Vec` storage.
 ///
-/// The `Send + Sync` supertrait exists so the same trait works with the
-/// `rayon` feature's parallel paths; practically every matrix storage type
-/// satisfies it.
+/// The `Send + Sync` supertrait lets generic callers run independent fits on
+/// separate threads; practically every matrix storage type satisfies it.
 pub trait IpfMatrix: Send + Sync {
     type Scalar: Float + Send + Sync;
 
     fn shape(&self) -> &[usize];
+    /// Read one cell. Implementations should panic if any index is out of
+    /// bounds for its dimension, as the built-in ones do.
     fn get(&self, indices: &[usize]) -> Self::Scalar;
+    /// Write one cell, with the same bounds behavior as [`get`](Self::get).
     fn set(&mut self, indices: &[usize], value: Self::Scalar);
     fn ndim(&self) -> usize {
         self.shape().len()
@@ -139,14 +141,11 @@ impl<T: Float> DenseMatrix<T> {
     /// # Errors
     ///
     /// Returns [`IpfError::DataShapeMismatch`] if the data length doesn't
-    /// match the product of the shape dimensions, or if that product
-    /// overflows `usize`.
+    /// match the product of the shape dimensions, or if the product of the
+    /// nonzero dimensions overflows `usize`.
     pub fn from_shape_vec(shape: Vec<usize>, data: Vec<T>) -> Result<Self, IpfError> {
         // Validate that data length matches shape (with overflow check).
-        let expected_len = shape
-            .iter()
-            .try_fold(1usize, |acc, &s| acc.checked_mul(s));
-        if expected_len != Some(data.len()) {
+        if layout::checked_len(&shape) != Some(data.len()) {
             return Err(IpfError::DataShapeMismatch {
                 shape,
                 data_len: data.len(),
@@ -170,10 +169,7 @@ impl<T: Float> DenseMatrix<T> {
     /// Panics if the total number of elements overflows `usize`.
     #[must_use] 
     pub fn zeros(shape: Vec<usize>) -> Self {
-        let len: usize = shape
-            .iter()
-            .try_fold(1usize, |acc, &s| acc.checked_mul(s))
-            .expect("Shape overflows usize");
+        let len = layout::checked_len(&shape).expect("Shape overflows usize");
         let data = vec![T::zero(); len];
         let strides = layout::compute_strides(&shape);
 
@@ -190,10 +186,7 @@ impl<T: Float> DenseMatrix<T> {
     ///
     /// Panics if the total number of elements overflows `usize`.
     pub fn from_fn(shape: Vec<usize>, mut f: impl FnMut(&[usize]) -> T) -> Self {
-        let len: usize = shape
-            .iter()
-            .try_fold(1usize, |acc, &s| acc.checked_mul(s))
-            .expect("Shape overflows usize");
+        let len = layout::checked_len(&shape).expect("Shape overflows usize");
         let mut coords = vec![0usize; shape.len()];
         let mut data = Vec::with_capacity(len);
         for flat in 0..len {
@@ -215,11 +208,19 @@ impl<T: Float> DenseMatrix<T> {
     }
 
     /// Compute flat index from multi-dimensional indices.
+    ///
+    /// Every index is checked against its own dimension: an oversized column
+    /// would otherwise land silently on a cell in a later row.
     fn compute_index(&self, indices: &[usize]) -> usize {
         assert_eq!(
             indices.len(),
             self.shape.len(),
             "Index dimension mismatch"
+        );
+        assert!(
+            indices.iter().zip(&self.shape).all(|(&i, &len)| i < len),
+            "Index {indices:?} out of bounds for shape {:?}",
+            self.shape
         );
         indices
             .iter()
@@ -425,6 +426,31 @@ mod tests {
 
         matrix.set(&[1, 2], 20.0);
         assert_eq!(matrix.get(&[1, 2]), 20.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds for shape [2, 3]")]
+    fn test_get_out_of_bounds_column() {
+        // Flat index 5 exists, but column 5 doesn't.
+        let _ = DenseMatrix::<f64>::zeros(vec![2, 3]).get(&[0, 5]);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds for shape [2, 3]")]
+    fn test_set_out_of_bounds_column() {
+        DenseMatrix::<f64>::zeros(vec![2, 3]).set(&[0, 3], 1.0);
+    }
+
+    #[test]
+    fn test_oversized_shape_with_zero_dimension_rejected() {
+        // No cells, but the strides or margin lengths would overflow.
+        for shape in [vec![0, usize::MAX, 2], vec![usize::MAX, 0, 2]] {
+            assert!(matches!(
+                DenseMatrix::<f64>::from_shape_vec(shape, vec![]),
+                Err(IpfError::DataShapeMismatch { data_len: 0, .. })
+            ));
+        }
+        assert!(DenseMatrix::<f64>::from_shape_vec(vec![usize::MAX, 0], vec![]).is_ok());
     }
 
     #[test]

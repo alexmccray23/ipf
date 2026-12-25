@@ -10,6 +10,17 @@ pub enum IpfError {
     NegativeTarget { axis: usize, index: usize },
     /// A target marginal contains a non-finite value (NaN or infinity).
     NonFiniteTarget { axis: usize, index: usize },
+    /// The seed matrix contains a negative cell. IPF is only defined for
+    /// non-negative tables.
+    NegativeSeed { indices: Vec<usize> },
+    /// A complementary and a 1-D constraint describe the same margin of a 2-D
+    /// matrix but give it different targets. `index` is the first position
+    /// where they disagree.
+    ContradictoryConstraints {
+        complementary_axis: usize,
+        one_dimensional_axis: usize,
+        index: usize,
+    },
     /// A constraint's axis is out of bounds for the matrix dimensionality.
     AxisOutOfBounds { axis: usize, ndim: usize },
     /// Two constraints of the same kind target the same axis.
@@ -23,7 +34,7 @@ pub enum IpfError {
     /// Matrices have different shapes (e.g. in `cell_weights`).
     MatrixShapeMismatch { expected: Vec<usize>, got: Vec<usize> },
     /// Data length doesn't match the product of the shape dimensions
-    /// (or that product overflows `usize`).
+    /// (or the shape is too large to index with `usize`).
     DataShapeMismatch { shape: Vec<usize>, data_len: usize },
     /// In `cell_weights`: a cell that is zero in the original matrix is
     /// nonzero in the fitted matrix (violates the IPF invariant that
@@ -48,6 +59,18 @@ impl fmt::Display for IpfError {
             Self::NonFiniteTarget { axis, index } => {
                 write!(f, "non-finite target at axis {axis}, index {index}")
             }
+            Self::NegativeSeed { indices } => {
+                write!(f, "negative seed value at cell {indices:?}")
+            }
+            Self::ContradictoryConstraints {
+                complementary_axis,
+                one_dimensional_axis,
+                index,
+            } => write!(
+                f,
+                "complementary constraint on axis {complementary_axis} and 1-D constraint on axis \
+                 {one_dimensional_axis} describe the same margin but disagree at index {index}"
+            ),
             Self::AxisOutOfBounds { axis, ndim } => {
                 write!(f, "constraint axis {axis} out of bounds for {ndim}-dimensional matrix")
             }

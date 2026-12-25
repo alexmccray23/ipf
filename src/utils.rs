@@ -120,7 +120,7 @@ mod tests {
         let row_targets = vec![12.0, 30.0]; // axis 1
         let col_targets = vec![10.0, 14.0, 18.0]; // axis 0
 
-        ipf_2d(&mut fitted, &row_targets, &col_targets).unwrap();
+        assert!(ipf_2d(&mut fitted, &row_targets, &col_targets).unwrap().converged);
 
         let w = cell_weights(&original, &fitted).unwrap();
 

@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+
 mod convergence;
 mod engine;
 mod error;
@@ -36,6 +38,21 @@ mod root_import_tests {
             fn _marginal_constraint(_: MarginalConstraint<f64>) {}
             fn _validated_constraints(_: ValidatedConstraints<f64>) {}
         }
+    }
+
+    /// `unwrap_err` needs `Debug` on the success types.
+    #[test]
+    fn test_builders_support_unwrap_err() {
+        let err = ConstraintSet::new().add_1d(0, vec![-1.0]).unwrap_err();
+        assert_eq!(err, IpfError::NegativeTarget { axis: 0, index: 0 });
+        let err = ConstraintSet::new()
+            .add_1d(0, vec![1.0])
+            .unwrap()
+            .add_1d(1, vec![2.0])
+            .unwrap()
+            .build()
+            .unwrap_err();
+        assert!(matches!(err, IpfError::InconsistentMarginals { .. }));
     }
 
     /// `IpfError` works with `?` into boxed errors and formats readably.
@@ -111,6 +128,39 @@ mod serde_tests {
     }
 
     #[test]
+    fn test_nan_residual_round_trip() {
+        let report = ConvergenceReport::<f64> {
+            converged: false,
+            iterations: 2,
+            final_residual: f64::NAN,
+            residual_history: Some(vec![0.5, f64::NAN]),
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        let back: ConvergenceReport<f64> = serde_json::from_str(&json).unwrap();
+        assert!(!back.converged);
+        assert!(back.final_residual.is_nan());
+        let history = back.residual_history.unwrap();
+        assert_eq!(history[0], 0.5);
+        assert!(history[1].is_nan());
+    }
+
+    #[test]
+    fn test_report_json_stays_compatible() {
+        // Written by 0.2, and with the optional history left out.
+        for json in [
+            r#"{"converged":true,"iterations":3,"final_residual":0.25,"residual_history":null}"#,
+            r#"{"converged":true,"iterations":3,"final_residual":0.25}"#,
+        ] {
+            let report: ConvergenceReport<f64> = serde_json::from_str(json).unwrap();
+            assert_eq!(report.final_residual, 0.25);
+            assert!(report.residual_history.is_none());
+        }
+        // A missing residual is still an error, not a NaN.
+        let json = r#"{"converged":true,"iterations":3}"#;
+        assert!(serde_json::from_str::<ConvergenceReport<f64>>(json).is_err());
+    }
+
+    #[test]
     fn test_ipf_error_round_trip() {
         let err: IpfError = IpfError::StructuralZero { axis: 0, index: 3 };
         let json = serde_json::to_string(&err).unwrap();
@@ -127,6 +177,7 @@ mod serde_tests {
         let json = serde_json::to_string(&vc).unwrap();
         // Should serialize successfully
         assert!(json.contains("grand_total"));
+        assert!(!json.contains("tolerance"));
         // ValidatedConstraints intentionally does not implement Deserialize
     }
 }

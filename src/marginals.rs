@@ -1,5 +1,6 @@
 use num_traits::Float;
 
+use crate::convergence::default_tolerance;
 use crate::error::IpfError;
 
 /// How a constraint's targets relate to the matrix dimensions.
@@ -17,7 +18,7 @@ pub enum ConstraintKind {
 }
 
 /// A single marginal constraint: "The sums along `axis` must equal `targets`."
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -34,7 +35,7 @@ pub struct MarginalConstraint<T: Float> {
 
 /// Builder for assembling a complete constraint set.
 /// Validates that target totals are consistent across axes at build time.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ConstraintSet<T: Float> {
     constraints: Vec<MarginalConstraint<T>>,
 }
@@ -126,7 +127,9 @@ impl<T: Float> ConstraintSet<T> {
         });
         Ok(self)
     }
-    /// Build `ValidatedConstraints` with default tolerance (1e-10).
+    /// Build `ValidatedConstraints` with the default tolerance: 1e-10
+    /// relative to the grand total, or 32 epsilons for types too coarse for
+    /// that (about 4e-6 for `f32`).
     ///
     /// # Errors
     ///
@@ -137,17 +140,26 @@ impl<T: Float> ConstraintSet<T> {
     /// Panics if `T` cannot represent the default tolerance `1e-10`
     /// (never the case for `f32`/`f64`).
     pub fn build(self) -> Result<ValidatedConstraints<T>, IpfError> {
-        let default_tolerance = T::from(1e-10).unwrap();
-        self.build_with_tolerance(default_tolerance)
+        self.build_with_tolerance(default_tolerance())
     }
 
     /// Build `ValidatedConstraints` with a custom tolerance for grand total validation.
+    ///
+    /// `tolerance` is interpreted **relative** to the first constraint's grand
+    /// total `G` (clamped to at least 1), matching
+    /// [`ConvergenceConfig::tolerance`](crate::ConvergenceConfig::tolerance):
+    /// totals are consistent when `|G - total_i| <= tolerance * max(G, 1)`.
+    ///
+    /// Accepting a mismatch does not reconcile it: the solver cannot drive the
+    /// margin residual to zero when totals disagree, so a tolerance looser than
+    /// the convergence tolerance may yield fits that never converge. Rescale
+    /// the targets to a common total first if they are known to be rounded.
     ///
     /// # Errors
     ///
     /// Returns [`IpfError::DuplicateAxis`] if two constraints of the same
     /// kind target the same axis, or [`IpfError::InconsistentMarginals`] if
-    /// the constraints' grand totals differ by more than `tolerance`.
+    /// the constraints' grand totals differ by more than the scaled tolerance.
     ///
     /// # Panics
     ///
@@ -159,6 +171,7 @@ impl<T: Float> ConstraintSet<T> {
             return Ok(ValidatedConstraints {
                 constraints: Vec::new(),
                 grand_total: T::zero(),
+                tolerance,
             });
         }
 
@@ -181,13 +194,17 @@ impl<T: Float> ConstraintSet<T> {
             .iter()
             .fold(T::zero(), |acc, &x| acc + x);
 
+        // Relative to the grand total: summing population-scale targets leaves
+        // rounding error far above any fixed absolute tolerance.
+        let threshold = tolerance * first_total.max(T::one());
+
         // Validate that all constraints have the same grand total
         for constraint in self.constraints.iter().skip(1) {
             let total: T = constraint.targets.iter().fold(T::zero(), |acc, &x| acc + x);
             let diff = (total - first_total).abs();
 
             // Check if difference is significant
-            if diff > tolerance {
+            if diff > threshold {
                 return Err(IpfError::InconsistentMarginals {
                     axis_a: self.constraints[0].axis,
                     axis_b: constraint.axis,
@@ -200,6 +217,7 @@ impl<T: Float> ConstraintSet<T> {
         Ok(ValidatedConstraints {
             constraints: self.constraints,
             grand_total: first_total,
+            tolerance,
         })
     }
 }
@@ -207,6 +225,7 @@ impl<T: Float> ConstraintSet<T> {
 /// Validated and immutable - grand totals are consistent,
 /// no negative targets, shapes are known.
 /// Only constructable via `ConstraintSet::build()`.
+#[derive(Debug)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize),
@@ -215,6 +234,9 @@ impl<T: Float> ConstraintSet<T> {
 pub struct ValidatedConstraints<T: Float> {
     constraints: Vec<MarginalConstraint<T>>,
     grand_total: T, // cached since we already computed it during validation
+    /// Relative tolerance the grand totals were checked with.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    tolerance: T,
 }
 
 impl<T: Float> ValidatedConstraints<T> {
@@ -225,6 +247,41 @@ impl<T: Float> ValidatedConstraints<T> {
     /// Returns the grand total (sum of all targets), consistent across axes.
     pub const fn grand_total(&self) -> T {
         self.grand_total
+    }
+    /// Reject a complementary and a 1-D constraint that describe the same
+    /// margin of a 2-D matrix with different targets: neither could undo the
+    /// other's work, so the fit would never converge.
+    ///
+    /// Runs at fit time because the constraints alone don't reveal how many
+    /// dimensions the matrix has. Uses the tolerance the set was built with,
+    /// so accepted rounding slack is accepted here too. Shapes must already be
+    /// validated.
+    pub(crate) fn check_contradictions(&self, ndim: usize) -> Result<(), IpfError> {
+        if ndim != 2 {
+            return Ok(());
+        }
+        let of_kind = |kind| self.constraints.iter().filter(move |c| c.kind == kind);
+        let threshold = self.tolerance * self.grand_total.max(T::one());
+        for comp in of_kind(ConstraintKind::Complementary) {
+            for one_d in of_kind(ConstraintKind::OneDimensional) {
+                if one_d.axis == comp.axis {
+                    continue; // different margins
+                }
+                let disagreement = comp
+                    .targets
+                    .iter()
+                    .zip(&one_d.targets)
+                    .position(|(&a, &b)| (a - b).abs() > threshold);
+                if let Some(index) = disagreement {
+                    return Err(IpfError::ContradictoryConstraints {
+                        complementary_axis: comp.axis,
+                        one_dimensional_axis: one_d.axis,
+                        index,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
     /// Returns the number of constrained axes.
     pub const fn num_axes(&self) -> usize {
@@ -450,12 +507,73 @@ mod tests {
         let cs = cs.add_complementary(0, vec![10.0, 20.0]).expect("Failed to add axis 0");
         let cs = cs.add_complementary(1, vec![15.0, 15.0 + 1e-11]).expect("Failed to add axis 1");
 
-        // Should pass with default tolerance (1e-10)
+        // Should pass with default tolerance (1e-10 * 30)
         let result_default = cs.clone().build();
         assert!(result_default.is_ok());
 
-        // Should fail with tighter tolerance
-        let result_tight = cs.build_with_tolerance(1e-12);
+        // Should fail with tighter tolerance (1e-13 * 30 < 1e-11)
+        let result_tight = cs.build_with_tolerance(1e-13);
         assert!(result_tight.is_err());
+    }
+
+    #[test]
+    fn test_population_scale_float_dust_accepted() {
+        // The same total split two ways: the sums differ only by float
+        // rounding, which at 3.3e8 is far above an absolute 1e-10.
+        let total = 3.3e8;
+        let dust = 1e-6;
+        let result = ConstraintSet::<f64>::new()
+            .add_1d(0, vec![total * 0.25, total * 0.75])
+            .unwrap()
+            .add_1d(1, vec![total * 0.5, total * 0.5 + dust])
+            .unwrap()
+            .build();
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_population_scale_real_mismatch_rejected() {
+        // One person out of 330 million is a genuine mismatch, not dust.
+        let result = ConstraintSet::<f64>::new()
+            .add_1d(0, vec![1.0e8, 2.3e8])
+            .unwrap()
+            .add_1d(1, vec![1.65e8, 1.65e8 + 1.0])
+            .unwrap()
+            .build();
+        assert!(matches!(
+            result,
+            Err(IpfError::InconsistentMarginals { axis_a: 0, axis_b: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn test_f32_default_allows_rounding_only() {
+        let build = |b: Vec<f32>| {
+            ConstraintSet::new()
+                .add_1d(0, vec![0.1f32, 0.2, 0.7])
+                .unwrap()
+                .add_1d(1, b)
+                .unwrap()
+                .build()
+        };
+        // Sums to 1 + epsilon: rounding, not a mismatch.
+        assert!(build(vec![0.5, 0.5 + f32::EPSILON]).is_ok());
+        // A hundredth of a percentage point is a real mismatch.
+        assert!(build(vec![0.5, 0.5001]).is_err());
+    }
+
+    #[test]
+    fn test_small_totals_use_absolute_scale() {
+        // Totals below 1 clamp the scale to 1 rather than shrinking it.
+        let build = |b: f64| {
+            ConstraintSet::<f64>::new()
+                .add_1d(0, vec![0.05, 0.05])
+                .unwrap()
+                .add_1d(1, vec![0.05, b])
+                .unwrap()
+                .build()
+        };
+        assert!(build(0.05 + 5e-11).is_ok());
+        assert!(build(0.05 + 5e-10).is_err());
     }
 }

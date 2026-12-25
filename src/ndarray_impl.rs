@@ -112,6 +112,28 @@ mod tests {
     }
 
     #[test]
+    fn test_negative_seed_found_without_flat_data() {
+        // A transposed array has no row-major slice, so this takes the
+        // element-by-element path; indices must be in the transposed frame.
+        let mut arr = ArrayD::from_shape_vec(IxDyn(&[2, 3]), vec![1.0, 2.0, -3.0, 4.0, 5.0, 6.0])
+            .unwrap()
+            .reversed_axes();
+        assert!(IpfMatrix::flat_data(&arr).is_none());
+        let constraints = ConstraintSet::new()
+            .add_1d(0, vec![1.0; 3])
+            .unwrap()
+            .build()
+            .unwrap();
+        let err = IpfSolver::new().fit(&mut arr, &constraints).unwrap_err();
+        assert_eq!(
+            err,
+            crate::IpfError::NegativeSeed {
+                indices: vec![2, 0]
+            }
+        );
+    }
+
+    #[test]
     fn test_ipf_2d_convergence() {
         let mut arr = ArrayD::from_shape_vec(
             IxDyn(&[2, 2]),
